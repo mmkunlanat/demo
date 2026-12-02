@@ -185,6 +185,12 @@
     margin: 10mm;
 }
 
+/* The vehicle schedule prints on one A4 portrait page; printSchedule() zooms it to fit. */
+@page fm-schedule {
+    size: A4 portrait !important;
+    margin: 4mm 6mm !important;
+}
+
 @media print {
     html.fm-printing,
     html.fm-printing body {
@@ -200,6 +206,17 @@
     html.fm-printing #fm-print-root {
         display: block;
         page: fm-a4;
+    }
+
+    html.fm-printing #fm-print-root.fm-print-schedule {
+        page: fm-schedule;
+        break-inside: avoid;
+    }
+
+    #fm-print-root.fm-print-schedule [data-test='schedule-sheet'] {
+        border: 0;
+        box-shadow: none;
+        padding: 0;
     }
 
     #fm-print-root .fm-sheet {

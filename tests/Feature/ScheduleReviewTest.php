@@ -66,6 +66,8 @@ test('the Head of Admin sees each day waiting for review on the approver portal'
 });
 
 test('the full loop: send, return with a comment, fix, send again, approve and release to the driver', function () {
+    approveByDepartmentHead('BK-0005');
+
     $admin = Livewire::test('pages::admin.schedule')
         ->call('startDispatch', 'BK-0005')
         ->set('vehicle', 'Toyota Fortuner · กข 1234')
@@ -131,6 +133,8 @@ test('the full loop: send, return with a comment, fix, send again, approve and r
 });
 
 test('the admin can save an assignment and send it for review in one step', function () {
+    approveByDepartmentHead('BK-0006');
+
     Livewire::test('pages::admin.schedule')
         ->call('startDispatch', 'BK-0006')
         ->set('vehicle', 'Toyota Fortuner · กข 1234')

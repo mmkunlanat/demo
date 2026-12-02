@@ -34,12 +34,15 @@ use App\Models\User;
  *     time: ?string,
  *     passengers: int,
  *     place: string,
+ *     added_by?: ?string,
  * }
  * @phpstan-type BookingRequest array{
  *     id: string,
+ *     parent_id: ?string,
  *     requester_id: ?int,
  *     requester_name: string,
  *     requester_department: ?string,
+ *     related_departments: list<string>,
  *     requester_phone: ?string,
  *     preferred_driver: ?string,
  *     booking_date: ?string,
@@ -78,6 +81,7 @@ use App\Models\User;
  *     stops?: list<BookingStop>,
  *     requester_name?: string,
  *     requester_department?: ?string,
+ *     related_departments?: list<string>,
  *     requester_phone?: ?string,
  *     preferred_driver?: ?string,
  *     booking_date?: ?string,
@@ -92,6 +96,9 @@ use App\Models\User;
  * admin assigns is still kept in `driver`; `preferred_driver` is only the booker's wish.
  * `booking_date` is the date the booker wrote on the form (Y-m-d); `created_at` stays the
  * moment it was actually sent. Older requests have no booking date.
+ *
+ * `related_departments` names the other departments a request concerns. Everyone in those
+ * departments may read the request (read only); only the booker may edit or cancel it.
  */
 interface BookingRequestStore
 {
@@ -108,6 +115,13 @@ interface BookingRequestStore
      * @return list<BookingRequest>
      */
     public function forRequester(User $requester): array;
+
+    /**
+     * Get the requests made for a department or naming it as a related department, newest first.
+     *
+     * @return list<BookingRequest>
+     */
+    public function forDepartment(string $department): array;
 
     /**
      * Get the trips assigned to a driver whose schedule the Head of Admin has approved.
@@ -161,8 +175,46 @@ interface BookingRequestStore
     public function advanceTrip(string $id, TripProgress $progress, ?string $note, string $by): array;
 
     /**
+     * Take some stops (indexes into `stops`) of an approved request still waiting for a vehicle,
+     * so the admin team can put them on one vehicle. When only part of the stops is chosen, they
+     * move to a new part of the request (e.g. BK-0005-2, `parent_id` BK-0005) with the same
+     * requester and approval; the rest stay on the original. Choosing every stop returns the request as it is.
+     *
+     * @param  list<int>  $indexes
+     * @return BookingRequest the request (or new part) that now holds exactly the chosen stops
+     */
+    public function splitStops(string $id, array $indexes): array;
+
+    /**
+     * Add a stop to a scheduled trip from the vehicle schedule (marked as added by the admin team).
+     * A schedule already sent for review or approved goes back to draft, to be sent again.
+     *
+     * @param  array{detail: string, time: ?string, passengers: int, place: string}  $stop
+     * @return BookingRequest
+     */
+    public function addStop(string $id, array $stop, User $addedBy): array;
+
+    /**
+     * Take a stop off a scheduled trip (it must keep at least one). A stop the admin team added is
+     * deleted; a stop from the booker's request goes back to the requests waiting for a vehicle,
+     * as its own part of the request. A reviewed schedule goes back to draft.
+     *
+     * @return BookingRequest the trip without the stop
+     */
+    public function removeStop(string $id, int $index, User $removedBy): array;
+
+    /**
+     * Take an approved trip off the vehicle schedule: it loses its vehicle, driver and schedule
+     * review and waits for a vehicle again.
+     *
+     * @return BookingRequest
+     */
+    public function unassign(string $id, User $removedBy): array;
+
+    /**
      * Mark one destination of a trip as done (index into its stops; a trip without stops has one).
-     * Finishing the last destination moves the trip to TripProgress::Delivered, which completes the booking.
+     * The trip stays open after the last destination: the driver then presses "finish job",
+     * which moves it to TripProgress::Delivered (advanceTrip) and completes the booking.
      *
      * `stop_completions` holds the time each destination was done (null while it is not).
      *

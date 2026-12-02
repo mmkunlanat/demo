@@ -11,11 +11,11 @@
     use App\Enums\ScheduleReviewStatus;
 
     $store = app(BookingRequestStore::class);
-    $allRequests = $store->all();
+    $departmentRequests = app(\App\Services\ApproverScope::class)->requestsFor(auth()->user());
     $canReviewSchedules = auth()->user()?->can('review-vehicle-schedules') ?? false;
 
-    $pendingCount = count(array_filter($allRequests, fn (array $request): bool => $request['status'] === BookingStatus::Pending));
-    $decidedCount = count(array_filter($allRequests, fn (array $request): bool => $request['status'] !== BookingStatus::Pending && $request['approver_name'] !== null));
+    $pendingCount = count(array_filter($departmentRequests, fn (array $request): bool => $request['status'] === BookingStatus::Pending));
+    $decidedCount = count(array_filter($departmentRequests, fn (array $request): bool => $request['status'] !== BookingStatus::Pending && $request['approver_name'] !== null));
     $approvedScheduleDays = count(array_unique(array_column(array_filter(
         $store->forScheduleReview(),
         fn (array $request): bool => $request['schedule_review'] === ScheduleReviewStatus::Approved

@@ -93,7 +93,7 @@ test('a driver whose name matches the signed-in user sees their own trips', func
         ->assertDontSee('BK-0008');
 });
 
-test('a driver accepts, sets off, finishes each destination in order and the last one closes the trip', function () {
+test('a driver accepts, sets off, finishes each destination in order, then finishes the job', function () {
     $trip = twoStopTripFor(now()->toDateString());
 
     Livewire::test('pages::driver.index')->call('startTrip', $trip['id'])->assertForbidden();
@@ -117,7 +117,18 @@ test('a driver accepts, sets off, finishes each destination in order and the las
         ->and($halfway['stop_completions'][0])->toBe(now()->toIso8601String())
         ->and($halfway['stop_completions'][1] ?? null)->toBeNull();
 
-    $component->call('completeStop', $trip['id'], 1);
+    $component->call('finishTrip', $trip['id'])->assertForbidden();
+
+    $component = Livewire::test('pages::driver.index')
+        ->call('completeStop', $trip['id'], 1)
+        ->assertSeeHtml('data-test="finish-'.$trip['id'].'"');
+
+    $allStopsDone = app(BookingRequestStore::class)->find($trip['id']);
+    expect($allStopsDone['status'])->toBe(BookingStatus::Approved)
+        ->and($allStopsDone['trip_progress'])->toBe(TripProgress::EnRoute)
+        ->and($allStopsDone['stop_completions'])->not->toContain(null);
+
+    $component->call('finishTrip', $trip['id'])->assertHasNoErrors();
 
     $finished = app(BookingRequestStore::class)->find($trip['id']);
     expect($finished['status'])->toBe(BookingStatus::Completed)
@@ -127,7 +138,7 @@ test('a driver accepts, sets off, finishes each destination in order and the las
     $component->assertSee('ปฏิบัติภารกิจเสร็จสิ้นครบทุกจุดหมายแล้ว (2/2 งาน)');
 });
 
-test('the last finished destination can be undone only while the trip is open', function () {
+test('the last finished destination can be undone until the job is finished', function () {
     $trip = twoStopTripFor(now()->toDateString());
     $component = Livewire::test('pages::driver.index')
         ->call('acceptTrip', $trip['id'])
@@ -139,17 +150,24 @@ test('the last finished destination can be undone only while the trip is open', 
 
     $component->call('completeStop', $trip['id'], 0)
         ->call('completeStop', $trip['id'], 1)
+        ->call('undoStop', $trip['id'], 1);
+
+    expect(app(BookingRequestStore::class)->find($trip['id'])['stop_completions'][1])->toBeNull();
+
+    $component->call('completeStop', $trip['id'], 1)
+        ->call('finishTrip', $trip['id'])
         ->call('undoStop', $trip['id'], 1)
         ->assertForbidden();
 
     expect(app(BookingRequestStore::class)->find($trip['id'])['status'])->toBe(BookingStatus::Completed);
 });
 
-test('a trip without mission rows has one destination that closes it', function () {
+test('a trip without mission rows has one destination, then the job is finished', function () {
     Livewire::test('pages::driver.index')
         ->call('acceptTrip', 'BK-0008')
         ->call('startTrip', 'BK-0008')
-        ->call('completeStop', 'BK-0008', 0);
+        ->call('completeStop', 'BK-0008', 0)
+        ->call('finishTrip', 'BK-0008');
 
     expect(app(BookingRequestStore::class)->find('BK-0008')['status'])->toBe(BookingStatus::Completed);
 });

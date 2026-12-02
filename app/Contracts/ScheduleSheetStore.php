@@ -34,4 +34,27 @@ interface ScheduleSheetStore
      * Set or clear (null) a vehicle's highlight colour for the day.
      */
     public function setColor(string $date, string $vehicleId, ?string $color): void;
+
+    /**
+     * Blank rows the dispatcher added at the end of the day's sheet, in order. Each can be given
+     * a vehicle (its label) before a booker job is pulled onto it.
+     *
+     * @return list<array{id: string, vehicle: ?string}>
+     */
+    public function extraRows(string $date): array;
+
+    /**
+     * Add a blank row at the end of the day's sheet and return its id.
+     */
+    public function addExtraRow(string $date): string;
+
+    /**
+     * Choose (or clear) the vehicle of a blank row.
+     */
+    public function setExtraRowVehicle(string $date, string $rowId, ?string $vehicleLabel): void;
+
+    /**
+     * Remove a blank row.
+     */
+    public function removeExtraRow(string $date, string $rowId): void;
 }

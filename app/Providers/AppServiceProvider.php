@@ -11,6 +11,7 @@ use App\Contracts\StaffDirectory;
 use App\Contracts\VehicleStore;
 use App\Enums\UserRole;
 use App\Models\User;
+use App\Services\ApproverScope;
 use App\Services\CentralUserProvider;
 use App\Services\SessionBookingRequestStore;
 use App\Services\SessionBookingSettingsStore;
@@ -63,6 +64,8 @@ class AppServiceProvider extends ServiceProvider
      */
     protected function configureGates(): void
     {
+        Gate::define('approve-booking-requests', fn (User $user): bool => app(ApproverScope::class)->isApprover($user));
+
         Gate::define('review-vehicle-schedules', function (User $user): bool {
             $member = app(StaffDirectory::class)->findByEmail($user->email);
 

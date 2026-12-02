@@ -194,7 +194,7 @@ new #[Title('My trips')] class extends BookingRequestList {
     }
 
     /**
-     * Mark the trip's current destination done; the last one completes the trip.
+     * Mark the trip's current destination done. After the last one the driver presses "finish job".
      */
     public function completeStop(string $id, int $index): void
     {
@@ -206,9 +206,21 @@ new #[Title('My trips')] class extends BookingRequestList {
 
         $this->refreshBookingRequests();
 
-        Flux::toast(variant: 'success', text: $updated['status'] === BookingStatus::Completed
-            ? __('Every destination of :id is done. The trip is complete.', ['id' => $trip['id']])
+        Flux::toast(variant: 'success', text: $this->currentStopIndex($updated) === null
+            ? __('Every destination of :id is done. Press "Finish job" to close the trip.', ['id' => $trip['id']])
             : __('Destination :number of :id done.', ['number' => $index + 1, 'id' => $trip['id']]));
+    }
+
+    /**
+     * Close the trip once every destination is done; the booking is then completed.
+     */
+    public function finishTrip(string $id): void
+    {
+        $trip = $this->selectTripOrFail($id);
+
+        abort_unless($this->isUnderway($trip) && $this->currentStopIndex($trip) === null, 403);
+
+        $this->moveTrip($trip, TripProgress::Delivered);
     }
 
     /**
@@ -776,6 +788,8 @@ new #[Title('My trips')] class extends BookingRequestList {
                                     <flux:button disabled>🔒 {{ __('Set off (accept the job first)') }}</flux:button>
                                 @elseif ($isAccepted)
                                     <flux:button variant="primary" class="[--color-accent:var(--color-emerald-600)]" wire:click="startTrip('{{ $trip['id'] }}')" data-test="start-{{ $trip['id'] }}">🚐 {{ __('Set off now') }}</flux:button>
+                                @elseif ($isUnderway && $doneCount === $stopCount)
+                                    <flux:button variant="primary" class="[--color-accent:var(--color-emerald-600)]" wire:click="finishTrip('{{ $trip['id'] }}')" data-test="finish-{{ $trip['id'] }}">✅ {{ __('Finish job') }}</flux:button>
                                 @elseif ($isUnderway)
                                     <span class="text-sm font-semibold text-blue-700 dark:text-blue-400">{{ __('On the mission (:done/:total jobs)', ['done' => $doneCount, 'total' => $stopCount]) }}</span>
                                 @elseif ($isComplete)
