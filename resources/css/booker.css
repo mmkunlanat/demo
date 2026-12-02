@@ -1,0 +1,24 @@
+/*
+ * Booker and Approver pages theme: blue primary actions on a light-grey page.
+ * Scoped to elements inside .booker-theme / .approver-theme (and the main area that holds them),
+ * so the Driver and Admin pages keep the default look.
+ */
+
+.booker-theme,
+.approver-theme {
+    --color-accent: var(--color-blue-600);
+    --color-accent-content: var(--color-blue-600);
+    --color-accent-foreground: var(--color-white);
+}
+
+.dark .booker-theme,
+.dark .approver-theme {
+    --color-accent: var(--color-blue-500);
+    --color-accent-content: var(--color-blue-400);
+    --color-accent-foreground: var(--color-white);
+}
+
+html:not(.dark) [data-flux-main]:has(> .booker-theme),
+html:not(.dark) [data-flux-main]:has(> .approver-theme) {
+    background-color: var(--color-slate-50);
+}

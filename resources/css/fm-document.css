@@ -1,0 +1,219 @@
+/*
+ * FM vehicle request form ("ใบขออนุมัติการใช้รถ") shown in the Booker page's request modal.
+ * Every selector is prefixed with "fm-" (or scoped to html.fm-printing) so no other page is affected.
+ */
+
+.fm-sheet {
+    --fm-ink: #111827;
+    --fm-muted: #4b5563;
+    --fm-rule: #1f2937;
+    --fm-signature: #1e3a8a;
+
+    position: relative;
+    box-sizing: border-box;
+    width: 210mm;
+    max-width: 100%;
+    min-height: 297mm;
+    margin: 0 auto;
+    padding: 14mm 15mm 12mm;
+    background: #fff;
+    color: var(--fm-ink);
+    border: 1px solid #9ca3af;
+    box-shadow: 0 1px 3px rgb(0 0 0 / 0.12);
+    font-family: 'Sarabun', 'TH Sarabun New', 'Leelawadee UI', 'Noto Sans Thai', 'Tahoma', sans-serif;
+    font-size: 14.5px;
+    line-height: 1.55;
+}
+
+.fm-head {
+    position: relative;
+    margin-bottom: 14px;
+}
+
+.fm-submitted {
+    margin: 0;
+    text-align: right;
+    font-size: 13.5px;
+}
+
+.fm-title {
+    margin: 6px 0 0;
+    text-align: center;
+    font-size: 24px;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+}
+
+.fm-line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 4px 10px;
+    margin-bottom: 10px;
+}
+
+.fm-label {
+    white-space: nowrap;
+}
+
+.fm-label--strong {
+    font-weight: 700;
+}
+
+.fm-spacer {
+    flex: 1 1 0;
+}
+
+.fm-field {
+    display: inline-block;
+    min-height: 1.55em;
+    padding: 0 6px;
+    border-bottom: 1px dotted var(--fm-rule);
+    font-weight: 600;
+    text-align: center;
+}
+
+.fm-field--strong {
+    font-weight: 700;
+}
+
+.fm-grow {
+    flex: 1 1 160px;
+}
+
+.fm-short {
+    min-width: 54px;
+}
+
+.fm-medium {
+    min-width: 110px;
+}
+
+.fm-left {
+    text-align: left;
+}
+
+.fm-table {
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+    margin: 6px 0 14px;
+}
+
+.fm-table th,
+.fm-table td {
+    border: 1px solid var(--fm-rule);
+    padding: 6px 10px;
+    vertical-align: middle;
+    overflow-wrap: anywhere;
+}
+
+.fm-table thead th {
+    background: #e5e7eb;
+    font-weight: 700;
+    text-align: center;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+}
+
+.fm-trip-table tbody tr {
+    height: 34px;
+}
+
+.fm-trip-table tbody th {
+    font-weight: 700;
+    text-align: center;
+}
+
+.fm-center {
+    text-align: center;
+}
+
+.fm-notes {
+    margin-bottom: 16px;
+}
+
+.fm-signatures td {
+    width: 33.33%;
+    padding: 8px 10px 10px;
+    text-align: center;
+    vertical-align: top;
+}
+
+.fm-sign-label {
+    margin: 0;
+    font-size: 11.5px;
+    color: var(--fm-muted);
+}
+
+.fm-sign-name {
+    min-height: 2.6em;
+    margin: 4px 0 0;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--fm-rule);
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    color: var(--fm-signature);
+    font-size: 16px;
+    font-weight: 600;
+}
+
+.fm-sign-name--rejected {
+    color: #b91c1c;
+}
+
+.fm-sign-caption {
+    margin: 4px 0 0;
+    font-size: 12.5px;
+    font-weight: 600;
+}
+
+.fm-footnote {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--fm-signature);
+}
+
+/* The print copy only exists while printing (see the Booker page's printForm()). */
+#fm-print-root {
+    display: none;
+}
+
+@page fm-a4 {
+    size: A4 portrait;
+    margin: 10mm;
+}
+
+@media print {
+    html.fm-printing,
+    html.fm-printing body {
+        background: #fff !important;
+        min-height: 0 !important;
+    }
+
+    html.fm-printing body > *:not(#fm-print-root),
+    html.fm-printing dialog {
+        display: none !important;
+    }
+
+    html.fm-printing #fm-print-root {
+        display: block;
+        page: fm-a4;
+    }
+
+    #fm-print-root .fm-sheet {
+        width: 100%;
+        min-height: 0;
+        padding: 6mm 8mm;
+        border: 0;
+        box-shadow: none;
+    }
+
+    #fm-print-root .fm-table tr,
+    #fm-print-root .fm-signatures,
+    #fm-print-root .fm-notes,
+    #fm-print-root .fm-footnote {
+        break-inside: avoid;
+    }
+}
