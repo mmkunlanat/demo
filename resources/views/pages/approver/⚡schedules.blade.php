@@ -41,6 +41,7 @@ use Livewire\Attributes\Url;
  * @property-read array<string, int> $requestTabCounts
  * @property-read list<array{vehicle: Vehicle, state: string, trip_count: int, note: ?string}> $assignableVehicleStates
  * @property-read BookingRequest|null $formRequest
+ * @property-read array<string, string> $vehicleDayStates
  * @property-read list<array{id: string, vehicle: Vehicle|null}> $extraRows
  * @property-read list<array{date: string, note: ?string, by: ?string}> $returnedDays
  * @property-read int $requestsNeedingAction
@@ -596,9 +597,12 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
             && $trip['vehicle'] !== null
             && in_array($trip['status'], [BookingStatus::Approved, BookingStatus::Completed], true));
 
-        return array_map(function (array $vehicle) use ($probe, $dayTrips): array {
+        $sheetNotes = app(ScheduleSheetStore::class)->forDate($probe['travel_date']);
+
+        return array_map(function (array $vehicle) use ($probe, $dayTrips, $sheetNotes): array {
             $trips = array_filter($dayTrips, fn (array $trip): bool => $trip['vehicle'] === $vehicle['label']);
-            $problem = app(BookingAssignmentChecker::class)->problems($probe, $vehicle['label'], '', $probe['departure_time'], $probe['return_time'])['vehicle'] ?? null;
+            $problem = app(BookingAssignmentChecker::class)->problems($probe, $vehicle['label'], '', $probe['departure_time'], $probe['return_time'])['vehicle']
+                ?? (($sheetNotes[$vehicle['id']]['busy'] ?? false) ? __('Marked busy on the vehicle schedule.') : null);
 
             $state = match (true) {
                 ! $vehicle['status']->isAssignable() => 'unavailable',
@@ -1082,6 +1086,22 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
     }
 
     /**
+     * Save a comment typed straight into its row (an empty comment removes it).
+     */
+    public function saveCommentInline(string $vehicleId, string $comment): void
+    {
+        abort_if(app(VehicleStore::class)->find($vehicleId) === null, 404);
+
+        $comment = trim($comment);
+
+        abort_if(mb_strlen($comment) > 255, 422);
+
+        app(ScheduleSheetStore::class)->setComment($this->scheduleDate, $vehicleId, $comment === '' ? null : $comment);
+
+        unset($this->sheetNotes);
+    }
+
+    /**
      * Remove a vehicle's comment for the day.
      */
     public function clearComment(string $vehicleId): void
@@ -1105,6 +1125,76 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
     }
 
     /**
+     * Cycle the licence plate cell's background: type colour → yellow → green → white → yellow ...
+     */
+    public function cyclePlateColor(string $vehicleId): void
+    {
+        abort_if(app(VehicleStore::class)->find($vehicleId) === null, 404);
+
+        $current = $this->sheetNotes[$vehicleId]['plate_color'] ?? null;
+        $colors = ScheduleSheetStore::PLATE_COLORS;
+        $next = $current === null ? $colors[0] : $colors[(array_search($current, $colors, true) + 1) % count($colors)];
+
+        app(ScheduleSheetStore::class)->setPlateColor($this->scheduleDate, $vehicleId, $next);
+
+        unset($this->sheetNotes);
+    }
+
+    /**
+     * Switch the pink highlight of a vehicle's time cell on or off.
+     */
+    public function toggleTimeHighlight(string $vehicleId): void
+    {
+        abort_if(app(VehicleStore::class)->find($vehicleId) === null, 404);
+
+        app(ScheduleSheetStore::class)->setTimeHighlight($this->scheduleDate, $vehicleId, ! ($this->sheetNotes[$vehicleId]['time_pink'] ?? false));
+
+        unset($this->sheetNotes);
+    }
+
+    /**
+     * Mark a vehicle busy (not free for more jobs today) or free again.
+     */
+    public function toggleVehicleBusy(string $vehicleId): void
+    {
+        abort_if(app(VehicleStore::class)->find($vehicleId) === null, 404);
+
+        $isBusy = ! ($this->sheetNotes[$vehicleId]['busy'] ?? false);
+
+        app(ScheduleSheetStore::class)->setBusy($this->scheduleDate, $vehicleId, $isBusy);
+
+        unset($this->sheetNotes, $this->vehicleDayStates, $this->assignableVehicleStates);
+
+        Flux::toast(variant: $isBusy ? 'warning' : 'success', text: $isBusy ? __('Vehicle marked busy for this day.') : __('Vehicle marked free for this day.'));
+    }
+
+    /**
+     * Each fleet vehicle's state on the schedule day, keyed by label: "unavailable" (not in service),
+     * "busy" (marked busy, or a trip still open), "finished" (every trip done) or "free".
+     *
+     * @return array<string, string>
+     */
+    #[Computed]
+    public function vehicleDayStates(): array
+    {
+        $states = [];
+
+        foreach (app(VehicleStore::class)->all() as $vehicle) {
+            $trips = array_filter($this->dayTrips, fn (array $trip): bool => $trip['vehicle'] === $vehicle['label']);
+
+            $states[$vehicle['label']] = match (true) {
+                ! $vehicle['status']->isAssignable() => 'unavailable',
+                ($this->sheetNotes[$vehicle['id']]['busy'] ?? false) => 'busy',
+                $trips !== [] && array_filter($trips, fn (array $trip): bool => $trip['status'] !== BookingStatus::Completed) === [] => 'finished',
+                $trips !== [] => 'busy',
+                default => 'free',
+            };
+        }
+
+        return $states;
+    }
+
+    /**
      * Forget cached lists after a change.
      */
     protected function refreshBookingRequests(): void
@@ -1119,7 +1209,7 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
      */
     protected function forgetDay(): void
     {
-        unset($this->dayTrips, $this->sheetRows, $this->sheetNotes, $this->dayStatus, $this->waitingRequests, $this->draftSchedules, $this->pickableRequests, $this->pickTabCounts, $this->extraRows, $this->returnedDays, $this->requestsNeedingAction, $this->bookingGroups, $this->listedBookingGroups, $this->requestTabCounts, $this->assignableVehicleStates, $this->formRequest);
+        unset($this->dayTrips, $this->sheetRows, $this->sheetNotes, $this->dayStatus, $this->waitingRequests, $this->draftSchedules, $this->pickableRequests, $this->pickTabCounts, $this->extraRows, $this->returnedDays, $this->requestsNeedingAction, $this->bookingGroups, $this->listedBookingGroups, $this->requestTabCounts, $this->assignableVehicleStates, $this->formRequest, $this->vehicleDayStates);
     }
 }; ?>
 
@@ -1154,6 +1244,7 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
     $dayPill = $statusPills[$this->dayStatus];
 
     $fleetForSelect = app(VehicleStore::class)->all();
+    $vehicleStateNames = ['free' => __('Free'), 'finished' => __('Finished'), 'busy' => __('Busy'), 'unavailable' => __('Not available')];
 
     /*
      * The row's status chip: the driver's progress (with jobs done / total) once the schedule is approved.
@@ -1408,13 +1499,21 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
                             @php
                                 $vehicle = $row['vehicle'];
                                 $trip = $row['trip'];
-                                $note = $this->sheetNotes[$vehicle['id']] ?? ['comment' => null, 'color' => null];
+                                $note = $this->sheetNotes[$vehicle['id']] ?? ScheduleSheetStore::EMPTY_ROW;
                                 $rowColor = $note['color'] ? $rowColors[$note['color']] : '';
                                 $isLastRowOfVehicle = ($this->sheetRows[$loop->index + 1]['vehicle']['id'] ?? null) !== $vehicle['id'];
                                 $rowKey = $vehicle['id'].'-'.($trip['id'] ?? 'empty');
                                 $isApprovedTrip = $trip !== null && $trip['status'] === BookingStatus::Approved;
                                 $isEditableTrip = $trip !== null && $this->isTripEditable($trip);
                                 $plateWithType = fn (array $fleetVehicle): string => $fleetVehicle['plate'].' ('.$fleetVehicle['type']->label().')';
+                                $plateBackground = match ($note['plate_color'] ?? null) {
+                                    'yellow' => 'bg-[#ffff99] dark:bg-yellow-500/30',
+                                    'green' => 'bg-[#bbf7d0] dark:bg-green-500/30',
+                                    'white' => 'bg-white dark:bg-zinc-900',
+                                    default => $plateColors[$vehicle['type']->value] ?? '',
+                                };
+                                $vehicleState = $this->vehicleDayStates[$vehicle['label']] ?? 'free';
+                                $isMarkedBusy = (bool) ($note['busy'] ?? false);
                             @endphp
                             @php
                                 $isHighlighted = $trip !== null && $highlightTrip === $trip['id'];
@@ -1428,7 +1527,7 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
                                 <td class="border border-zinc-800 px-2 py-4 font-bold dark:border-zinc-600 {{ $rowColor }}">{{ $loop->iteration }}</td>
 
                                 {{-- Plate (type) --}}
-                                <td class="border border-zinc-800 px-2 py-2 font-bold text-zinc-900 dark:border-zinc-600 dark:text-white {{ $plateColors[$vehicle['type']->value] ?? '' }}" title="{{ $vehicle['model'] }}">
+                                <td class="border border-zinc-800 px-2 py-2 font-bold text-zinc-900 dark:border-zinc-600 dark:text-white {{ $plateBackground }}" title="{{ $vehicle['model'] }}" data-test="plate-{{ $rowKey }}">
                                     @if ($isApprovedTrip)
                                         <select
                                             wire:change="changeTrip('{{ $trip['id'] }}', 'vehicle', $event.target.value)"
@@ -1437,12 +1536,15 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
                                         >
                                             @foreach ($fleetForSelect as $fleetVehicle)
                                                 @if ($fleetVehicle['label'] === $vehicle['label'] || in_array($fleetVehicle['label'], $assignableVehicleLabels, true))
-                                                    <option value="{{ $fleetVehicle['label'] }}" @selected($fleetVehicle['label'] === $vehicle['label'])>{{ $plateWithType($fleetVehicle) }}</option>
+                                                    <option value="{{ $fleetVehicle['label'] }}" @selected($fleetVehicle['label'] === $vehicle['label'])>{{ $plateWithType($fleetVehicle) }} — {{ $vehicleStateNames[$this->vehicleDayStates[$fleetVehicle['label']] ?? 'free'] }}</option>
                                                 @endif
                                             @endforeach
                                         </select>
                                     @else
                                         <span>{{ $plateWithType($vehicle) }}</span>
+                                    @endif
+                                    @if ($isMarkedBusy)
+                                        <span class="mt-0.5 block text-[11px] font-semibold text-red-600 print:hidden" data-test="marked-busy-{{ $vehicle['id'] }}">🔴 {{ __('Busy') }}</span>
                                     @endif
                                 </td>
 
@@ -1479,7 +1581,7 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
                                             {{ $trip['driver'] }}
                                         @endif
                                     </td>
-                                    <td class="border border-zinc-800 px-2 py-2 font-semibold dark:border-zinc-600 {{ $rowColor }}">
+                                    <td @class(['border border-zinc-800 px-2 py-2 font-semibold dark:border-zinc-600', 'time-bg-pink bg-pink-200 dark:bg-pink-500/30' => $note['time_pink'] ?? false, $rowColor => ! ($note['time_pink'] ?? false)]) data-test="time-{{ $rowKey }}">
                                         @if ($isApprovedTrip)
                                             <button type="button" wire:click="startDispatch('{{ $trip['id'] }}')" class="rounded-md px-1 py-1 hover:bg-zinc-100 dark:hover:bg-zinc-800" title="{{ __('Change times') }}">
                                                 {{ $clock($trip['departure_time']) }}{{ $trip['return_time'] ? ' / '.$clock($trip['return_time']) : '' }}
@@ -1496,7 +1598,7 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
                                 @else
                                     <td class="border border-zinc-800 px-2 py-2 text-zinc-500 dark:border-zinc-600 {{ $rowColor }}">#N/A</td>
                                     <td class="border border-zinc-800 px-2 py-2 text-zinc-400 dark:border-zinc-600 {{ $rowColor }}">{{ __('Choose driver') }}</td>
-                                    <td class="border border-zinc-800 px-2 py-2 dark:border-zinc-600 {{ $rowColor }}"></td>
+                                    <td @class(['border border-zinc-800 px-2 py-2 dark:border-zinc-600', 'time-bg-pink bg-pink-200 dark:bg-pink-500/30' => $note['time_pink'] ?? false, $rowColor => ! ($note['time_pink'] ?? false)]) data-test="time-{{ $rowKey }}"></td>
                                     <td class="border border-zinc-800 px-2 py-2 text-zinc-400 dark:border-zinc-600 {{ $rowColor }}">{{ __('Department/Section') }}</td>
                                     <td class="border border-zinc-800 px-2 py-2 text-zinc-400 dark:border-zinc-600 {{ $rowColor }}">K.{{ __('name') }}1/K.{{ __('name') }}2</td>
                                 @endif
@@ -1504,6 +1606,18 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
                                 {{-- Tools --}}
                                 <td class="border border-zinc-800 bg-slate-50 px-2 py-2 print:hidden dark:border-zinc-600 dark:bg-zinc-800/60">
                                     <div class="flex flex-wrap items-center justify-center gap-1">
+                                        {{-- Free / busy for more jobs today (busy: not offered for new jobs) --}}
+                                        <button
+                                            type="button"
+                                            wire:click="toggleVehicleBusy('{{ $vehicle['id'] }}')"
+                                            @class([
+                                                'rounded-full border px-2 py-0.5 text-[11px] font-semibold',
+                                                'border-red-200 bg-red-50 text-red-700' => $vehicleState === 'busy' || $vehicleState === 'unavailable',
+                                                'border-green-200 bg-green-50 text-green-700' => $vehicleState === 'free' || $vehicleState === 'finished',
+                                            ])
+                                            title="{{ $isMarkedBusy ? __('Mark this vehicle free for this day') : __('Mark this vehicle busy for this day') }}"
+                                            data-test="busy-toggle-{{ $rowKey }}"
+                                        >{{ in_array($vehicleState, ['busy', 'unavailable'], true) ? '🔴 '.$vehicleStateNames[$vehicleState] : '🟢 '.$vehicleStateNames[$vehicleState] }}</button>
                                         @if ($trip)
                                             @php
                                                 $chip = $tripChip($trip);
@@ -1534,6 +1648,8 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
                                                 <flux:menu.item icon="x-mark" wire:click="setRowColor('{{ $vehicle['id'] }}')">{{ __('No colour') }}</flux:menu.item>
                                             </flux:menu>
                                         </flux:dropdown>
+                                        <flux:button size="xs" class="border-yellow-300! bg-[#ffff99]!" wire:click="cyclePlateColor('{{ $vehicle['id'] }}')" :title="__('Plate colour: yellow → green → white')" data-test="plate-color-{{ $rowKey }}"><span aria-hidden="true">🎨</span></flux:button>
+                                        <flux:button size="xs" :class="($note['time_pink'] ?? false) ? 'border-pink-300! bg-pink-200!' : ''" wire:click="toggleTimeHighlight('{{ $vehicle['id'] }}')" :title="__('Highlight the time in pink')" data-test="time-pink-{{ $rowKey }}"><span aria-hidden="true">⏰</span></flux:button>
                                         @if ($isEditableTrip)
                                             <flux:button
                                                 size="xs"
@@ -1616,9 +1732,20 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
                             {{-- Comment --}}
                             @if ($note['comment'] && $isLastRowOfVehicle)
                                 <tr wire:key="sheet-comment-{{ $vehicle['id'] }}">
-                                    <td colspan="7" class="border border-zinc-800 bg-orange-100 px-4 py-3 text-start font-semibold text-red-600 dark:border-zinc-600 dark:bg-orange-500/15 dark:text-red-400">
+                                    <td colspan="7" class="border border-zinc-800 bg-[#ffe6cc] px-4 py-2 text-start font-bold text-[#dc2626] dark:border-zinc-600 dark:bg-orange-500/15 dark:text-red-400" data-test="comment-row-{{ $vehicle['id'] }}">
                                         <div class="flex items-center justify-between gap-3">
-                                            <span>{{ $note['comment'] }}</span>
+                                            {{-- Edited right here: saved when the box loses focus or Enter is pressed --}}
+                                            <input
+                                                type="text"
+                                                value="{{ $note['comment'] }}"
+                                                maxlength="255"
+                                                wire:change="saveCommentInline('{{ $vehicle['id'] }}', $event.target.value)"
+                                                x-on:keydown.enter.prevent="$el.blur()"
+                                                class="w-full rounded border border-transparent bg-transparent px-1 py-1 font-bold text-[#dc2626] hover:border-red-200 focus:border-red-400 focus:bg-white/60 focus:outline-none print:hidden dark:text-red-400"
+                                                aria-label="{{ __('Comment for this vehicle') }}"
+                                                data-test="comment-input-{{ $vehicle['id'] }}"
+                                            />
+                                            <span class="hidden print:inline">{{ $note['comment'] }}</span>
                                             <button type="button" wire:click="clearComment('{{ $vehicle['id'] }}')" class="text-red-500 hover:text-red-700 print:hidden" aria-label="{{ __('Remove comment') }}">✕</button>
                                         </div>
                                     </td>

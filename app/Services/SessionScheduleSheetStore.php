@@ -22,8 +22,11 @@ class SessionScheduleSheetStore implements ScheduleSheetStore
      */
     public function forDate(string $date): array
     {
+        /** @var array<string, array<string, mixed>> $stored */
+        $stored = (array) $this->session->get($this->keyFor($date), []);
+
         /** @var array<string, ScheduleSheetRow> $rows */
-        $rows = (array) $this->session->get($this->keyFor($date), []);
+        $rows = array_map(fn (array $row): array => [...self::EMPTY_ROW, ...$row], $stored);
 
         return $rows;
     }
@@ -95,16 +98,40 @@ class SessionScheduleSheetStore implements ScheduleSheetStore
     }
 
     /**
+     * {@inheritDoc}
+     */
+    public function setPlateColor(string $date, string $vehicleId, ?string $color): void
+    {
+        $this->change($date, $vehicleId, 'plate_color', in_array($color, self::PLATE_COLORS, true) ? $color : null);
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    public function setTimeHighlight(string $date, string $vehicleId, bool $isHighlighted): void
+    {
+        $this->change($date, $vehicleId, 'time_pink', $isHighlighted);
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    public function setBusy(string $date, string $vehicleId, bool $isBusy): void
+    {
+        $this->change($date, $vehicleId, 'busy', $isBusy);
+    }
+
+    /**
      * Change one field of a vehicle's row, dropping the row once it holds nothing.
      *
-     * @param  'comment'|'color'  $field
+     * @param  'comment'|'color'|'plate_color'|'time_pink'|'busy'  $field
      */
-    protected function change(string $date, string $vehicleId, string $field, ?string $value): void
+    protected function change(string $date, string $vehicleId, string $field, string|bool|null $value): void
     {
         $rows = $this->forDate($date);
-        $row = [...($rows[$vehicleId] ?? ['comment' => null, 'color' => null]), $field => $value];
+        $row = [...self::EMPTY_ROW, ...($rows[$vehicleId] ?? []), $field => $value];
 
-        if ($row['comment'] === null && $row['color'] === null) {
+        if ($row == self::EMPTY_ROW) {
             unset($rows[$vehicleId]);
         } else {
             $rows[$vehicleId] = $row;

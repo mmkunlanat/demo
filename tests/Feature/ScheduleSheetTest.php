@@ -112,7 +112,7 @@ test('a vehicle comment and row colour are kept for that day and shown to the ap
         ->assertSee('สลับใช้งานกับแชมป์ วันที่ 29/10/2569');
 
     expect(app(ScheduleSheetStore::class)->forDate(sheetDate()))->toBe([
-        'VH-003' => ['comment' => 'สลับใช้งานกับแชมป์ วันที่ 29/10/2569', 'color' => 'pink'],
+        'VH-003' => ['comment' => 'สลับใช้งานกับแชมป์ วันที่ 29/10/2569', 'color' => 'pink', 'plate_color' => null, 'time_pink' => false, 'busy' => false],
     ])
         ->and(app(ScheduleSheetStore::class)->forDate(now()->addYear()->toDateString()))->toBe([]);
 
@@ -538,4 +538,60 @@ test('the save button confirms the schedule is kept as a draft', function () {
     Livewire::test('pages::approver.schedules')
         ->call('saveSchedule')
         ->assertDispatched('toast-show');
+});
+
+test('the plate cell cycles yellow, green and white, and the time cell can be highlighted pink', function () {
+    $component = Livewire::test('pages::approver.schedules')
+        ->call('cyclePlateColor', 'VH-002');
+
+    expect(app(ScheduleSheetStore::class)->forDate(now()->toDateString())['VH-002']['plate_color'])->toBe('yellow');
+
+    $component->call('cyclePlateColor', 'VH-002')->call('cyclePlateColor', 'VH-002');
+    expect(app(ScheduleSheetStore::class)->forDate(now()->toDateString())['VH-002']['plate_color'])->toBe('white');
+
+    $component->call('cyclePlateColor', 'VH-002');
+    expect(app(ScheduleSheetStore::class)->forDate(now()->toDateString())['VH-002']['plate_color'])->toBe('yellow');
+
+    $component->call('toggleTimeHighlight', 'VH-002')
+        ->assertSeeHtml('time-bg-pink');
+
+    expect(app(ScheduleSheetStore::class)->forDate(now()->toDateString())['VH-002']['time_pink'])->toBeTrue();
+
+    $component->call('toggleTimeHighlight', 'VH-002')
+        ->assertDontSeeHtml('time-bg-pink');
+});
+
+test('a vehicle marked busy is shown as busy and cannot be picked from the request side', function () {
+    approveByDepartmentHead('BK-0005');
+    $travelDate = app(BookingRequestStore::class)->find('BK-0005')['travel_date'];
+
+    Livewire::withQueryParams(['date' => $travelDate])
+        ->test('pages::approver.schedules')
+        ->assertSet('vehicleDayStates', fn (array $states): bool => $states['Hyundai H-1 · งจ 9012'] === 'free')
+        ->call('toggleVehicleBusy', 'VH-004')
+        ->assertSet('vehicleDayStates', fn (array $states): bool => $states['Hyundai H-1 · งจ 9012'] === 'busy')
+        ->assertSeeHtml('data-test="marked-busy-VH-004"');
+
+    $states = collect(Livewire::test('pages::approver.schedules')
+        ->call('startAssigningRequest', 'BK-0005')
+        ->get('assignableVehicleStates'))->mapWithKeys(fn (array $state): array => [$state['vehicle']['id'] => $state['state']]);
+
+    expect($states['VH-004'])->toBe('busy');
+});
+
+test('the plate dropdown shows each vehicle\'s state for the day', function () {
+    Livewire::test('pages::approver.schedules')
+        ->assertSee(['กข 1234 (', '— ไม่ว่าง', '— ว่าง']);
+});
+
+test('a comment can be edited right in its row, and emptying it removes it', function () {
+    Livewire::test('pages::approver.schedules')
+        ->call('saveCommentInline', 'VH-002', '  ซ่อมบำรุงช่วงบ่าย  ')
+        ->assertSeeHtml('data-test="comment-row-VH-002"');
+
+    expect(app(ScheduleSheetStore::class)->forDate(now()->toDateString())['VH-002']['comment'])->toBe('ซ่อมบำรุงช่วงบ่าย');
+
+    Livewire::test('pages::approver.schedules')
+        ->call('saveCommentInline', 'VH-002', '')
+        ->assertDontSeeHtml('data-test="comment-row-VH-002"');
 });
