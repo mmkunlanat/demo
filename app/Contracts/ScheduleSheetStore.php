@@ -9,7 +9,7 @@ namespace App\Contracts;
  * The trips themselves (vehicle, driver, times) live in BookingRequestStore.
  * The application currently binds a session-backed implementation.
  *
- * @phpstan-type ScheduleSheetRow array{comment: ?string, color: ?string, plate_color: ?string, time_pink: bool, busy: bool}
+ * @phpstan-type ScheduleSheetRow array{comment: ?string, color: ?string, plate_color: ?string, time_pink: bool, vehicle_status: ?string, hidden: bool}
  */
 interface ScheduleSheetStore
 {
@@ -26,7 +26,12 @@ interface ScheduleSheetStore
     /**
      * A vehicle's notes for a day when nothing is set.
      */
-    public const array EMPTY_ROW = ['comment' => null, 'color' => null, 'plate_color' => null, 'time_pink' => false, 'busy' => false];
+    public const array EMPTY_ROW = ['comment' => null, 'color' => null, 'plate_color' => null, 'time_pink' => false, 'vehicle_status' => null, 'hidden' => false];
+
+    /**
+     * What the dispatcher can mark a vehicle as for a day, over what its trips say.
+     */
+    public const array VEHICLE_STATUSES = ['available', 'busy'];
 
     /**
      * The notes for one day, keyed by vehicle id. Vehicles without notes are left out.
@@ -56,9 +61,14 @@ interface ScheduleSheetStore
     public function setTimeHighlight(string $date, string $vehicleId, bool $isHighlighted): void;
 
     /**
-     * Mark a vehicle busy (not free for more jobs) or free for the day, whatever its trips.
+     * Mark a vehicle "available" or "busy" for the day whatever its trips, or clear the mark (null).
      */
-    public function setBusy(string $date, string $vehicleId, bool $isBusy): void;
+    public function setVehicleStatus(string $date, string $vehicleId, ?string $status): void;
+
+    /**
+     * Hide (or show again) a vehicle's empty row on the day's sheet.
+     */
+    public function setHidden(string $date, string $vehicleId, bool $isHidden): void;
 
     /**
      * Blank rows the dispatcher added at the end of the day's sheet, in order. Each can be given
@@ -82,4 +92,22 @@ interface ScheduleSheetStore
      * Remove a blank row.
      */
     public function removeExtraRow(string $date, string $rowId): void;
+
+    /**
+     * Cells of the sheet the dispatcher can type over with their own text.
+     */
+    public const array CELL_FIELDS = ['plate', 'code', 'driver', 'time', 'department', 'booker'];
+
+    /**
+     * Text typed into the day's cells that is not a real vehicle, driver or request value
+     * (e.g. an outside driver), keyed by row ("trip:BK-0001", "vehicle:VH-001", "extra:row-x") and field.
+     *
+     * @return array<string, array<string, string>>
+     */
+    public function cellTexts(string $date): array;
+
+    /**
+     * Keep (or clear with null / blank) the text typed into one cell of a row for the day.
+     */
+    public function setCellText(string $date, string $rowKey, string $field, ?string $text): void;
 }

@@ -219,6 +219,20 @@
         padding: 0;
     }
 
+    /* Column widths of the 7 printed columns on A4 portrait. */
+    #fm-print-root.fm-print-schedule table {
+        min-width: 0 !important;
+        table-layout: fixed;
+    }
+
+    #fm-print-root.fm-print-schedule .col-no { width: 6%; }
+    #fm-print-root.fm-print-schedule .col-plate { width: 22%; }
+    #fm-print-root.fm-print-schedule .col-code { width: 9%; }
+    #fm-print-root.fm-print-schedule .col-driver { width: 18%; }
+    #fm-print-root.fm-print-schedule .col-time { width: 12%; }
+    #fm-print-root.fm-print-schedule .col-dept { width: 14%; }
+    #fm-print-root.fm-print-schedule .col-booker { width: 19%; }
+
     #fm-print-root .fm-sheet {
         width: 100%;
         min-height: 0;

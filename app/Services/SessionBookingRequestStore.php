@@ -246,6 +246,32 @@ class SessionBookingRequestStore implements BookingRequestStore
     /**
      * {@inheritDoc}
      */
+    public function correctTrip(string $id, array $changes, User $changedBy): array
+    {
+        $current = $this->storedOrFail($id);
+        $changes = array_intersect_key($changes, array_flip(['vehicle', 'driver', 'departure_time', 'return_time', 'requester_department', 'requester_name']));
+
+        $vehicle = $changes['vehicle'] ?? (string) $current['vehicle'];
+        $driver = $changes['driver'] ?? (string) $current['driver'];
+        $departureTime = $changes['departure_time'] ?? $current['departure_time'];
+        $returnTime = array_key_exists('return_time', $changes) ? ($changes['return_time'] ?: null) : $current['return_time'];
+
+        if (array_key_exists('return_time', $changes)) {
+            $changes['return_time'] = $returnTime;
+        }
+
+        $isUnderWay = $current['status'] === BookingStatus::Approved->value;
+
+        return $this->modify($id, [
+            ...$changes,
+            ...($isUnderWay && $current['vehicle'] !== null ? $this->assignmentProgress($id, $driver, $vehicle, $changedBy) : []),
+            ...($current['vehicle'] !== null ? $this->assignmentReview($id, $vehicle, $driver, $departureTime, $returnTime, $changedBy) : []),
+        ]);
+    }
+
+    /**
+     * {@inheritDoc}
+     */
     public function approveRequest(string $id, User $approver, ?string $note = null): array
     {
         return $this->modify($id, [
@@ -416,6 +442,76 @@ class SessionBookingRequestStore implements BookingRequestStore
             'departure_time' => $record['departure_time'],
             'stop_completions' => [],
             ...$this->reviewAfterStopChange($id, $addedBy),
+        ]);
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    public function insertStop(string $id, int $afterIndex, array $stop, User $addedBy): array
+    {
+        $record = $this->storedOrFail($id);
+        $stops = $this->stopsOrImplicitStop($record);
+        $position = max(0, min(count($stops), $afterIndex + 1));
+
+        array_splice($stops, $position, 0, [[
+            'detail' => $stop['detail'],
+            'time' => $stop['time'] ?: null,
+            'passengers' => max(1, (int) $stop['passengers']),
+            'place' => $stop['place'],
+            'added_by' => $addedBy->name,
+        ]]);
+
+        return $this->modify($id, [
+            ...$this->stopSummary($stops, $record['departure_time']),
+            'departure_time' => $record['departure_time'],
+            'stop_completions' => [],
+            ...$this->reviewAfterStopChange($id, $addedBy),
+        ]);
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    public function updateStop(string $id, int $index, array $stop, User $changedBy): array
+    {
+        $record = $this->storedOrFail($id);
+        $stops = $this->stopsOrImplicitStop($record);
+
+        if (! array_key_exists($index, $stops)) {
+            throw new InvalidArgumentException("Trip [{$id}] has no stop {$index}.");
+        }
+
+        $stops[$index] = [
+            ...$stops[$index],
+            'detail' => $stop['detail'],
+            'time' => $stop['time'] ?: null,
+            'passengers' => max(1, (int) $stop['passengers']),
+            'place' => $stop['place'],
+        ];
+
+        return $this->modify($id, [
+            ...$this->stopSummary($stops, $record['departure_time']),
+            'departure_time' => $record['departure_time'],
+            ...$this->reviewAfterStopChange($id, $changedBy),
+        ]);
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    public function changeTravelDate(string $id, string $travelDate, User $changedBy): array
+    {
+        $record = $this->storedOrFail($id);
+
+        if ($record['status'] !== BookingStatus::Approved->value || ! in_array($record['trip_progress'], [null, TripProgress::Assigned->value], true)) {
+            throw new InvalidArgumentException("Trip [{$id}] can no longer change its date.");
+        }
+
+        return $this->modify($id, [
+            'travel_date' => $travelDate,
+            'trip_log' => $this->appendLog($id, 'note', null, null, __('Travel date moved from :from to :to', ['from' => $record['travel_date'], 'to' => $travelDate]), $changedBy->name),
+            ...$this->reviewAfterStopChange($id, $changedBy),
         ]);
     }
 

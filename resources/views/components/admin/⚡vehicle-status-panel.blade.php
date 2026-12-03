@@ -108,7 +108,7 @@ new class extends Component {
                 <span aria-hidden="true">✅</span> {{ __('Finished :count vehicles', ['count' => count($this->finishedVehicles)]) }}
             </span>
             <span class="inline-flex items-center gap-1 rounded-full border border-blue-300 bg-blue-100 px-3 py-1 text-xs font-bold text-blue-800 dark:border-blue-500/40 dark:bg-blue-500/20 dark:text-blue-200">
-                <span aria-hidden="true">🚐</span> {{ __('On the road :count vehicles', ['count' => count($this->runningVehicles)]) }}
+                <span aria-hidden="true">🚗</span> {{ __('On the road :count vehicles', ['count' => count($this->runningVehicles)]) }}
             </span>
         </div>
     </div>
@@ -118,10 +118,13 @@ new class extends Component {
         <ul class="mt-2 flex flex-wrap gap-3">
             @foreach ($this->runningVehicles as $running)
                 <li wire:key="running-{{ $running['vehicle']['id'] }}-{{ $loop->index }}" class="flex items-center gap-3 rounded-xl border border-blue-200 bg-white px-4 py-2.5 shadow-xs dark:border-blue-500/40 dark:bg-zinc-900" data-test="running-vehicle-{{ $running['vehicle']['id'] }}">
-                    <span class="text-2xl" aria-hidden="true">🚐</span>
+                    <span class="text-2xl" aria-hidden="true">🚗</span>
                     <span class="space-y-0.5">
                         <span class="block font-bold text-zinc-900 dark:text-white">{{ $running['vehicle']['plate'] }} ({{ $running['vehicle']['type']->label() }})</span>
-                        <span class="block text-xs text-zinc-600 dark:text-zinc-300"><span aria-hidden="true">👤</span> {{ $running['driver'] ?? '-' }} · {{ __('Done :done/:total jobs', ['done' => $running['stops_done'], 'total' => $running['stops_total']]) }}</span>
+                        <span class="flex flex-wrap items-center gap-2 text-xs text-zinc-600 dark:text-zinc-300">
+                            <span><span aria-hidden="true">👤</span> {{ $running['driver'] ?? '-' }} · {{ __('Done :done/:total jobs', ['done' => $running['stops_done'], 'total' => $running['stops_total']]) }}</span>
+                            <span class="rounded-md bg-blue-100 px-1.5 py-0.5 font-semibold text-blue-800 dark:bg-blue-500/20 dark:text-blue-300"><span aria-hidden="true">🚗</span> {{ __('Running now') }}</span>
+                        </span>
                     </span>
                 </li>
             @endforeach

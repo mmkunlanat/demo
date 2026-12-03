@@ -195,6 +195,30 @@ interface BookingRequestStore
     public function addStop(string $id, array $stop, User $addedBy): array;
 
     /**
+     * Insert a stop added by the admin team right after the stop at $afterIndex (-1: first).
+     * A reviewed schedule goes back to draft.
+     *
+     * @param  array{detail: string, time: ?string, passengers: int, place: string}  $stop
+     * @return BookingRequest
+     */
+    public function insertStop(string $id, int $afterIndex, array $stop, User $addedBy): array;
+
+    /**
+     * Replace the text of one stop of a scheduled trip (typed in the vehicle schedule). A reviewed schedule goes back to draft.
+     *
+     * @param  array{detail: string, time: ?string, passengers: int, place: string}  $stop
+     * @return BookingRequest
+     */
+    public function updateStop(string $id, int $index, array $stop, User $changedBy): array;
+
+    /**
+     * Move a trip that is not on a vehicle yet (or whose driver has not accepted it) to another travel date.
+     *
+     * @return BookingRequest
+     */
+    public function changeTravelDate(string $id, string $travelDate, User $changedBy): array;
+
+    /**
      * Take a stop off a scheduled trip (it must keep at least one). A stop the admin team added is
      * deleted; a stop from the booker's request goes back to the requests waiting for a vehicle,
      * as its own part of the request. A reviewed schedule goes back to draft.
@@ -282,6 +306,16 @@ interface BookingRequestStore
      * @return BookingRequest
      */
     public function assign(string $id, User $assignedBy, string $vehicle, string $driver, string $departureTime, ?string $returnTime, ?string $note = null): array;
+
+    /**
+     * Correct a trip's vehicle, driver, times, department or booker name straight from the schedule,
+     * whatever stage it is at (a completed trip stays completed). A new driver on a trip still under
+     * way must accept it again, and a schedule under or past review goes back to draft.
+     *
+     * @param  array{vehicle?: string, driver?: string, departure_time?: string, return_time?: ?string, requester_department?: ?string, requester_name?: string}  $changes
+     * @return BookingRequest
+     */
+    public function correctTrip(string $id, array $changes, User $changedBy): array;
 
     /**
      * Mark an approved trip as completed.
