@@ -139,7 +139,7 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
     public string $pickTab = 'waiting';
 
     /**
-     * Stops ticked in the picker, as "request id:stop index" (all from one request).
+     * Stops ticked in the picker, as "request id:stop index" (stops of several requests can be ticked together).
      *
      * @var list<string>
      */
@@ -711,23 +711,21 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
 
         Flux::modal('assign-to-vehicle')->close();
 
-        if ($this->movingTripId !== null) {
-            $tripId = $this->movingTripId;
-            $this->movingTripId = null;
-        } else {
-            $tripId = $this->splitPickedStops()['id'];
+        $tripIds = $this->movingTripId !== null ? [$this->movingTripId] : array_column($this->splitPickedStops(), 'id');
+        $this->movingTripId = null;
+
+        foreach ($tripIds as $tripId) {
+            $trip = app(BookingRequestStore::class)->find($tripId) ?? abort(404);
+
+            if ($this->assignDate !== '' && $this->assignDate !== $trip['travel_date']) {
+                app(BookingRequestStore::class)->changeTravelDate($tripId, $this->assignDate, auth()->user());
+                $this->refreshBookingRequests();
+            }
+
+            $this->targetVehicle = $vehicleLabel;
+            $this->jumpToSheetAfterDispatch = true;
+            $this->dispatchRequest($tripId);
         }
-
-        $trip = app(BookingRequestStore::class)->find($tripId) ?? abort(404);
-
-        if ($this->assignDate !== '' && $this->assignDate !== $trip['travel_date']) {
-            app(BookingRequestStore::class)->changeTravelDate($tripId, $this->assignDate, auth()->user());
-            $this->refreshBookingRequests();
-        }
-
-        $this->targetVehicle = $vehicleLabel;
-        $this->jumpToSheetAfterDispatch = true;
-        $this->dispatchRequest($tripId);
     }
 
     /**
@@ -910,7 +908,8 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
     }
 
     /**
-     * Only the chosen day's draft trips are sent for review from this page.
+     * The chosen day's trips that can be sent for review from this page: drafts, and trips the
+     * approver returned for changes (they go back once fixed, even when only notes were changed).
      *
      * @return list<BookingRequest>
      */
@@ -918,7 +917,7 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
     public function draftSchedules(): array
     {
         return array_values(array_filter(
-            parent::draftSchedules(),
+            [...$this->returnedSchedules, ...parent::draftSchedules()],
             fn (array $trip): bool => $trip['travel_date'] === $this->scheduleDate,
         ));
     }
@@ -1015,31 +1014,24 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
     }
 
     /**
-     * Stops can only be pulled from one request at a time: ticking a stop of another
-     * request starts a new selection with that request.
+     * Ticked stops stay ticked: stops of several requests can be picked together, each only once.
      */
     public function updatedPickedStops(): void
     {
         $this->pickedStops = array_values(array_unique(array_map(strval(...), $this->pickedStops)));
-        $latest = end($this->pickedStops);
-
-        if ($latest === false) {
-            return;
-        }
-
-        $requestId = Str::beforeLast($latest, ':');
-
-        $this->pickedStops = array_values(array_filter($this->pickedStops, fn (string $value): bool => Str::beforeLast($value, ':') === $requestId));
     }
 
     /**
-     * Tick every stop of one waiting request (and only that request).
+     * Tick every stop of one waiting request, keeping the stops already ticked in other requests.
      */
     public function pickAllStops(string $id): void
     {
         $request = collect($this->waitingRequests)->firstWhere('id', $id) ?? abort(404);
 
-        $this->pickedStops = array_map(fn (int $index): string => "{$id}:{$index}", array_keys($this->stopsOfRequest($request)));
+        $this->pickedStops = array_values(array_unique([
+            ...$this->pickedStops,
+            ...array_map(fn (int $index): string => "{$id}:{$index}", array_keys($this->stopsOfRequest($request))),
+        ]));
     }
 
     /**
@@ -1062,36 +1054,70 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
             return;
         }
 
-        $part = $this->splitPickedStops();
+        $vehicleLabel = $this->targetVehicle;
+        $extraRowId = $this->targetExtraRow;
 
-        // Jobs pulled onto a vehicle's row run on the day of the sheet they were added to.
-        if ($this->targetVehicle !== null && $part['travel_date'] !== $this->scheduleDate) {
-            app(BookingRequestStore::class)->changeTravelDate($part['id'], $this->scheduleDate, auth()->user());
-            $this->refreshBookingRequests();
+        if ($vehicleLabel === null && count($this->pickedStopsByRequest()) > 1) {
+            Flux::toast(variant: 'warning', text: __('Open the picker from a vehicle row to put jobs of several requests on together.'));
+
+            return;
         }
 
-        $this->dispatchRequest($part['id']);
+        foreach ($this->splitPickedStops() as $part) {
+            // Jobs pulled onto a vehicle's row run on the day of the sheet they were added to.
+            if ($vehicleLabel !== null && $part['travel_date'] !== $this->scheduleDate) {
+                app(BookingRequestStore::class)->changeTravelDate($part['id'], $this->scheduleDate, auth()->user());
+                $this->refreshBookingRequests();
+            }
+
+            $this->targetVehicle = $vehicleLabel;
+            $this->targetExtraRow = $extraRowId;
+            $this->dispatchRequest($part['id']);
+        }
     }
 
     /**
-     * Split the ticked stops (all from one waiting request) off into their own part, or keep the whole request.
+     * The ticked stop indexes, grouped by request id in the order the requests were ticked.
      *
-     * @return BookingRequest
+     * @return array<string, list<int>>
+     */
+    protected function pickedStopsByRequest(): array
+    {
+        $groups = [];
+
+        foreach ($this->pickedStops as $value) {
+            $groups[Str::beforeLast($value, ':')][] = (int) Str::afterLast($value, ':');
+        }
+
+        return $groups;
+    }
+
+    /**
+     * Split the ticked stops of each waiting request off into their own part, or keep a request
+     * whole when all its stops are ticked. Every request is checked before any is split.
+     *
+     * @return list<BookingRequest>
      */
     protected function splitPickedStops(): array
     {
-        $requestId = Str::beforeLast($this->pickedStops[0] ?? '', ':');
-        $request = collect($this->waitingRequests)->firstWhere('id', $requestId) ?? abort(404);
-        $indexes = array_map(fn (string $value): int => (int) Str::afterLast($value, ':'), $this->pickedStops);
+        $picked = $this->pickedStopsByRequest();
 
-        abort_if(array_diff($indexes, array_keys($this->stopsOfRequest($request))) !== [], 404);
+        foreach ($picked as $requestId => $indexes) {
+            $request = collect($this->waitingRequests)->firstWhere('id', (string) $requestId) ?? abort(404);
 
-        $part = app(BookingRequestStore::class)->splitStops($request['id'], $indexes);
+            abort_if(array_diff($indexes, array_keys($this->stopsOfRequest($request))) !== [], 404);
+        }
+
+        $parts = [];
+
+        foreach ($picked as $requestId => $indexes) {
+            $parts[] = app(BookingRequestStore::class)->splitStops((string) $requestId, $indexes);
+        }
 
         $this->pickedStops = [];
         $this->refreshBookingRequests();
 
-        return $part;
+        return $parts;
     }
 
     /**
@@ -1200,41 +1226,15 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
     }
 
     /**
-     * Why a driver on file cannot take a job on this vehicle: they cannot drive now, or they are on
-     * another vehicle at an overlapping time. Jobs on the same vehicle, jobs moving with this one
-     * ($movingTogether: trip ids) and names typed by hand pass.
-     *
-     * @param  BookingRequest  $trip
-     * @param  list<string>  $movingTogether
+     * Why a driver on file cannot take a job: only when they cannot drive at all (on leave, inactive).
+     * A driver may take several jobs, even at overlapping times or while out on another job, so their
+     * other jobs are never a problem. Names typed by hand pass.
      */
-    protected function driverProblem(array $trip, string $vehicleLabel, string $driverName, string $departureTime, ?string $returnTime, array $movingTogether = []): ?string
+    protected function driverProblem(string $driverName): ?string
     {
         $driver = app(DriverStore::class)->findByName($driverName);
 
-        if ($driver === null) {
-            return null;
-        }
-
-        if (! $driver['status']->isAssignable()) {
-            return __('This driver is not available for trips.');
-        }
-
-        foreach ($this->bookingRequests as $other) {
-            $overlaps = $other['id'] !== $trip['id']
-                && ! in_array($other['id'], $movingTogether, true)
-                && $other['status'] === BookingStatus::Approved
-                && $other['travel_date'] === $trip['travel_date']
-                && $other['driver'] === $driverName
-                && $other['vehicle'] !== $vehicleLabel
-                && $other['departure_time'] < ($returnTime ?: '23:59')
-                && $departureTime < ($other['return_time'] ?? '23:59');
-
-            if ($overlaps) {
-                return __('Already assigned to :id at an overlapping time.', ['id' => $other['id']]);
-            }
-        }
-
-        return null;
+        return $driver !== null && ! $driver['status']->isAssignable() ? __('This driver is not available for trips.') : null;
     }
 
     /**
@@ -1260,7 +1260,7 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
                 continue;
             }
 
-            if ($this->driverProblem($trip, $vehicleLabel, $candidate, $trip['departure_time'], $trip['return_time']) === null) {
+            if ($this->driverProblem($candidate) === null) {
                 return $candidate;
             }
         }
@@ -1711,7 +1711,7 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
         foreach ($rowTrips as $rowTrip) {
             $problem = $this->vehicleProblem($rowTrip, $target['label'])
                 ?? ($rowTrip['status'] === BookingStatus::Approved
-                    ? $this->driverProblem($rowTrip, $target['label'], (string) $rowTrip['driver'], $rowTrip['departure_time'], $rowTrip['return_time'], $movingIds)
+                    ? $this->driverProblem((string) $rowTrip['driver'])
                     : null);
 
             if ($problem !== null) {
@@ -1909,7 +1909,7 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
 
         if ($trip['status'] === BookingStatus::Approved) {
             $problem = ($vehicle !== $trip['vehicle'] ? $this->vehicleProblem($trip, $vehicle) : null)
-                ?? $this->driverProblem($trip, $vehicle, $driver, $departureTime, $returnTime);
+                ?? $this->driverProblem($driver);
 
             if ($problem !== null) {
                 Flux::toast(variant: 'danger', text: $problem);
@@ -2178,7 +2178,6 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
 
         return $place.' ('.$detail.$time.' / '.e(__(':count people', ['count' => $line['passengers']])).')';
     };
-    $vehicleStateNames = ['free' => __('Free'), 'finished' => __('Finished'), 'busy' => __('Busy'), 'unavailable' => __('Not available')];
 
     /*
      * The row's status chip: the driver's progress (with jobs done / total) once the schedule is approved.
@@ -2215,6 +2214,20 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
 
     $assignableVehicleLabels = array_column($this->assignableVehicles, 'label');
     $assignableDriverNames = array_column($this->assignableDrivers, 'name');
+    /*
+     * A small tag for each driver in the driver lists: out on a job now, already has jobs this day, or free.
+     * Every driver on the list can still be picked: one driver may take several jobs.
+     */
+    $driverTag = function (string $driverName): array {
+        $driverTrips = array_filter($this->dayTrips, fn (array $trip): bool => $trip['driver'] === $driverName);
+        $isOnTheRoad = array_filter($driverTrips, fn (array $trip): bool => $trip['status'] === BookingStatus::Approved && in_array($trip['trip_progress'], [TripProgress::EnRoute, TripProgress::AtPickup], true)) !== [];
+
+        return match (true) {
+            $isOnTheRoad => ['text' => __('On duty now'), 'tone' => 'blue'],
+            $driverTrips !== [] => ['text' => __('Has :count jobs', ['count' => count($driverTrips)]), 'tone' => 'amber'],
+            default => ['text' => __('Free'), 'tone' => 'green'],
+        };
+    };
     $plateOption = function (array $fleetVehicle, ?string $rowVehicleLabel): array {
         $state = $this->vehicleDayStates[$fleetVehicle['label']] ?? 'free';
         $status = match (true) {
@@ -2357,9 +2370,6 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
 
         <div class="flex flex-wrap items-center gap-2">
             <span class="inline-flex items-center rounded-lg border px-3 py-1.5 text-xs font-semibold {{ $dayPill['class'] }}" data-test="day-status">{{ $dayPill['label'] }}</span>
-            <flux:button size="sm" variant="primary" class="[--color-accent:var(--color-sky-600)]" wire:click="addRow" data-test="add-row">
-                <span aria-hidden="true">➕</span> {{ __('Add vehicle / new row') }}
-            </flux:button>
             <flux:button size="sm" class="bg-slate-900! text-white! hover:bg-slate-800! dark:bg-zinc-700!" wire:click="saveSchedule" :title="__('Every change on the sheet is saved straight away.')" data-test="save-schedule">
                 <span aria-hidden="true">💾</span> {{ __('Save schedule') }}
             </flux:button>
@@ -2501,7 +2511,7 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
                                 <td class="border border-zinc-800 px-2 py-2 font-semibold dark:border-zinc-600">
                                     <x-admin.sheet-combobox
                                         wire:key="extra-code-{{ $extraRow['id'] }}-{{ md5(($extraTexts['code'] ?? '').$extraDriver) }}"
-                                        :options="array_map(fn (string $driverName): array => ['value' => $driverName, 'label' => $this->driverCodes[$driverName] ?? '#N/A', 'hint' => $driverName], $extraDriverChoices)"
+                                        :options="array_map(fn (string $driverName): array => ['value' => $driverName, 'label' => $this->driverCodes[$driverName] ?? '#N/A', 'hint' => $driverName, 'tags' => [$driverTag($driverName)]], $extraDriverChoices)"
                                         :value="$extraDriver"
                                         :display="$extraTexts['code'] ?? ''"
                                         placeholder="#N/A"
@@ -2516,7 +2526,7 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
                                 <td class="border border-zinc-800 px-2 py-2 font-semibold dark:border-zinc-600">
                                     <x-admin.sheet-combobox
                                         wire:key="extra-driver-{{ $extraRow['id'] }}-{{ md5($extraDriver) }}"
-                                        :options="array_map(fn (string $driverName): array => ['value' => $driverName, 'label' => $driverName, 'hint' => __('Code :code', ['code' => $this->driverCodes[$driverName] ?? '#N/A'])], $extraDriverChoices)"
+                                        :options="array_map(fn (string $driverName): array => ['value' => $driverName, 'label' => $driverName, 'hint' => __('Code :code', ['code' => $this->driverCodes[$driverName] ?? '#N/A']), 'tags' => [$driverTag($driverName)]], $extraDriverChoices)"
                                         :value="$extraDriver"
                                         :display="$extraDriver"
                                         :placeholder="__('Choose driver')"
@@ -2580,7 +2590,6 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
                                     'white' => 'bg-white dark:bg-zinc-900',
                                     default => $plateColors[$vehicle['type']->value] ?? '',
                                 };
-                                $vehicleState = $this->vehicleDayStates[$vehicle['label']] ?? 'free';
                                 $isMarkedBusy = ($note['vehicle_status'] ?? null) === 'busy';
                                 $plateOptions = array_values(array_map(
                                     fn (array $fleetVehicle): array => $plateOption($fleetVehicle, $vehicle['label']),
@@ -2645,7 +2654,7 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
                                 <td class="border border-zinc-800 px-2 py-2 font-semibold dark:border-zinc-600 {{ $rowColor }}">
                                     <x-admin.sheet-combobox
                                         wire:key="code-picker-{{ $rowKey }}-{{ md5($driverCodeDisplay.$rowDriver) }}"
-                                        :options="array_map(fn (string $driverName): array => ['value' => $driverName, 'label' => $this->driverCodes[$driverName] ?? '#N/A', 'hint' => $driverName], $driverChoices)"
+                                        :options="array_map(fn (string $driverName): array => ['value' => $driverName, 'label' => $this->driverCodes[$driverName] ?? '#N/A', 'hint' => $driverName, 'tags' => [$driverTag($driverName)]], $driverChoices)"
                                         :value="$rowDriver"
                                         :display="$driverCodeDisplay"
                                         placeholder="#N/A"
@@ -2662,7 +2671,7 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
                                 <td class="border border-zinc-800 px-2 py-2 font-semibold dark:border-zinc-600 {{ $rowColor }}">
                                     <x-admin.sheet-combobox
                                         wire:key="driver-picker-{{ $rowKey }}-{{ md5($rowDriver) }}"
-                                        :options="array_map(fn (string $driverName): array => ['value' => $driverName, 'label' => $driverName, 'hint' => __('Code :code', ['code' => $this->driverCodes[$driverName] ?? '#N/A'])], $driverChoices)"
+                                        :options="array_map(fn (string $driverName): array => ['value' => $driverName, 'label' => $driverName, 'hint' => __('Code :code', ['code' => $this->driverCodes[$driverName] ?? '#N/A']), 'tags' => [$driverTag($driverName)]], $driverChoices)"
                                         :value="$rowDriver"
                                         :display="$rowDriver"
                                         :placeholder="__('Choose driver')"
@@ -2731,18 +2740,6 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
                                 {{-- Tools --}}
                                 <td class="border border-zinc-800 bg-slate-50 px-2 py-2 print:hidden dark:border-zinc-600 dark:bg-zinc-800/60">
                                     <div class="flex flex-wrap items-center justify-center gap-1">
-                                        {{-- Free / busy for more jobs today (busy: not offered for new jobs) --}}
-                                        <button
-                                            type="button"
-                                            wire:click="toggleVehicleBusy('{{ $vehicle['id'] }}')"
-                                            @class([
-                                                'rounded-full border px-2 py-0.5 text-[11px] font-semibold',
-                                                'border-red-200 bg-red-50 text-red-700' => $vehicleState === 'busy' || $vehicleState === 'unavailable',
-                                                'border-green-200 bg-green-50 text-green-700' => $vehicleState === 'free' || $vehicleState === 'finished',
-                                            ])
-                                            title="{{ $isMarkedBusy ? __('Mark this vehicle free for this day') : __('Mark this vehicle busy for this day') }}"
-                                            data-test="busy-toggle-{{ $rowKey }}"
-                                        >{{ in_array($vehicleState, ['busy', 'unavailable'], true) ? '🔴 '.$vehicleStateNames[$vehicleState] : '🟢 '.$vehicleStateNames[$vehicleState] }}</button>
                                         @if ($trip)
                                             @php
                                                 $chip = $tripChip($trip);
@@ -2937,10 +2934,15 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
                                 </tr>
                             @endif
                         @endforeach
-
-                        {{-- Blank rows added with "Add vehicle / new row": choose a vehicle, then pull booker jobs onto it --}}
                     </tbody>
                 </table>
+            </div>
+
+            {{-- Add a row at the end of the sheet (bottom left, under the table) --}}
+            <div class="mt-3 flex justify-start print:hidden">
+                <flux:button size="sm" variant="primary" class="[--color-accent:var(--color-sky-600)]" wire:click="addRow" data-test="add-row">
+                    <span aria-hidden="true">➕</span> {{ __('Add vehicle / new row') }}
+                </flux:button>
             </div>
 
             @if ($this->hiddenVehicles !== [])
@@ -3156,7 +3158,7 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
                 @unless ($movingTripId)
                     <div class="rounded-xl border border-zinc-200 p-3 dark:border-zinc-700">
                         <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
-                            <p class="text-sm font-bold text-zinc-900 dark:text-white">1. {{ __('Tick the jobs to arrange (from one part at a time):') }}</p>
+                            <p class="text-sm font-bold text-zinc-900 dark:text-white">1. {{ __('Tick the jobs to arrange (several can be ticked):') }}</p>
                             <div class="flex gap-1">
                                 @foreach (collect($assigningGroup['parts'])->filter(fn (array $part): bool => $part['vehicle'] === null && $part['status'] === BookingStatus::Approved) as $waitingPart)
                                     <flux:button size="xs" wire:key="assign-all-{{ $waitingPart['id'] }}" wire:click="pickAllStops('{{ $waitingPart['id'] }}')">✓ {{ __('Select all') }}{{ count($assigningGroup['parts']) > 1 ? ' ('.$waitingPart['id'].')' : '' }}</flux:button>

@@ -67,7 +67,6 @@ test('a row change that breaks the dispatch rules is refused', function (string 
 })->with([
     'driver on leave' => ['driver', 'บุญส่ง ทองดี'],
     'vehicle in maintenance' => ['vehicle', 'Isuzu D-Max · ทต 3456'],
-    'driver already on an overlapping trip' => ['driver', 'ธีระ บุญมา'],
 ]);
 
 test('a booker request placed on a vehicle row goes straight onto that vehicle, with no dispatch window', function () {
@@ -309,12 +308,36 @@ test('pulling every job of a request puts the whole request on the vehicle witho
     expect(app(BookingRequestStore::class)->find('BK-0005-2'))->toBeNull();
 });
 
-test('jobs are pulled from one request at a time', function () {
+test('jobs of several requests stay ticked together and are put on the vehicle at once', function () {
+    approveByDepartmentHead('BK-0005', 'BK-0004');
+    $store = app(BookingRequestStore::class);
+
+    Livewire::test('pages::approver.schedules')
+        ->call('pickRequestFor', 'Hyundai H-1 · งจ 9012')
+        ->set('pickedStops', ['BK-0005:0'])
+        ->set('pickedStops', ['BK-0005:0', 'BK-0004:0'])
+        ->assertSet('pickedStops', ['BK-0005:0', 'BK-0004:0'])
+        ->call('pickAllStops', 'BK-0005')
+        ->assertSet('pickedStops', ['BK-0005:0', 'BK-0004:0', 'BK-0005:1'])
+        ->assertSeeHtml('data-test="picked-count">3<')
+        ->call('pullPickedStops')
+        ->assertHasNoErrors()
+        ->assertSet('pickedStops', []);
+
+    expect($store->find('BK-0005')['vehicle'])->toBe('Hyundai H-1 · งจ 9012')
+        ->and($store->find('BK-0004')['vehicle'])->toBe('Hyundai H-1 · งจ 9012')
+        ->and($store->find('BK-0005-2'))->toBeNull();
+});
+
+test('picking every job of one request keeps the jobs already ticked in another', function () {
     approveByDepartmentHead('BK-0005', 'BK-0004');
 
     Livewire::test('pages::approver.schedules')
         ->call('pickRequestFor', 'Hyundai H-1 · งจ 9012')
-        ->set('pickedStops', ['BK-0005:0', 'BK-0004:0'])
+        ->set('pickedStops', ['BK-0004:0'])
+        ->call('pickAllStops', 'BK-0005')
+        ->assertSet('pickedStops', ['BK-0004:0', 'BK-0005:0', 'BK-0005:1'])
+        ->call('clearPickedStops', 'BK-0005')
         ->assertSet('pickedStops', ['BK-0004:0']);
 });
 
@@ -986,4 +1009,56 @@ test('a row with several jobs and one driver moves to another vehicle in one go'
 
     expect($store->find('BK-0009'))->vehicle->toBe('Hyundai H-1 · งจ 9012')->driver->toBe('อนุชา แก้วมณี')
         ->and($store->find('BK-0005'))->vehicle->toBe('Hyundai H-1 · งจ 9012')->driver->toBe('อนุชา แก้วมณี');
+});
+
+test('another job can be slotted in for a driver who is out on a job right now, even at an overlapping time', function () {
+    $store = app(BookingRequestStore::class);
+    $store->advanceTrip('BK-0008', TripProgress::Accepted, null, 'สมชาย ใจดี');
+    $store->advanceTrip('BK-0008', TripProgress::EnRoute, null, 'สมชาย ใจดี');
+    $extra = $store->create([
+        'travel_date' => now()->toDateString(), 'departure_time' => '14:00', 'return_time' => '15:00', 'origin' => 'สำนักงานใหญ่',
+        'destination' => 'สาขาบางนา', 'passengers' => 2, 'purpose' => 'ส่งเอกสารด่วน', 'notes' => null,
+    ], User::factory()->create());
+    approveByDepartmentHead($extra['id']);
+
+    Livewire::test('pages::approver.schedules')
+        ->assertSee('กำลังปฏิบัติหน้าที่')
+        ->call('pickRequestFor', 'Hyundai H-1 · งจ 9012')
+        ->call('pickAllStops', $extra['id'])
+        ->call('pullPickedStops')
+        ->call('editSheetCell', 'trip:'.$extra['id'], 'driver', 'สมชาย ใจดี')
+        ->assertHasNoErrors();
+
+    expect($store->find($extra['id']))
+        ->vehicle->toBe('Hyundai H-1 · งจ 9012')
+        ->driver->toBe('สมชาย ใจดี');
+});
+
+test('a job given to a driver shows on their page straight away, and can be accepted once its schedule is approved', function () {
+    $store = app(BookingRequestStore::class);
+    approveByDepartmentHead('BK-0005');
+
+    Livewire::withQueryParams(['date' => $store->find('BK-0005')['travel_date']])
+        ->test('pages::approver.schedules')
+        ->call('pickRequestFor', 'Hyundai H-1 · งจ 9012')
+        ->call('pickAllStops', 'BK-0005')
+        ->call('pullPickedStops')
+        ->call('editSheetCell', 'trip:BK-0005', 'driver', 'ธีระ บุญมา');
+
+    Livewire::test('pages::driver.index', ['tab' => 'all'])
+        ->set('driverId', 'DR-004')
+        ->assertSeeHtml(['wire:poll.15s.visible', 'data-test="trip-BK-0005"', 'data-test="accept-locked-BK-0005"'])
+        ->call('acceptTrip', 'BK-0005')
+        ->assertNotFound();
+
+    $store->submitSchedule('BK-0005', auth()->user());
+    $store->approveSchedule('BK-0005', auth()->user());
+
+    Livewire::test('pages::driver.index', ['tab' => 'all'])
+        ->set('driverId', 'DR-004')
+        ->assertSeeHtml('data-test="accept-BK-0005"')
+        ->call('acceptTrip', 'BK-0005')
+        ->assertHasNoErrors();
+
+    expect($store->find('BK-0005')['trip_progress'])->toBe(TripProgress::Accepted);
 });

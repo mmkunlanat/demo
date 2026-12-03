@@ -115,14 +115,16 @@ new #[Title('My trips')] class extends BookingRequestList {
     }
 
     /**
-     * Trips released to the driver, in time order.
+     * Every trip of the driver, in time order: as soon as the admin team puts them on the schedule
+     * (those whose schedule is not confirmed yet are shown but cannot be accepted), plus cancelled
+     * trips that had been released.
      *
      * @return list<BookingRequest>
      */
     #[Computed]
     public function releasedTrips(): array
     {
-        $trips = $this->bookingRequests;
+        $trips = collect([...$this->bookingRequests, ...$this->assignedTrips])->keyBy('id')->values()->all();
 
         usort($trips, fn (array $first, array $second): int => [$first['travel_date'], $first['departure_time']] <=> [$second['travel_date'], $second['departure_time']]);
 
@@ -457,7 +459,7 @@ new #[Title('My trips')] class extends BookingRequestList {
     };
 @endphp
 
-<section class="approver-theme flex w-full flex-col gap-5">
+<section wire:poll.15s.visible class="approver-theme flex w-full flex-col gap-5">
     {{-- Driver header --}}
     <div class="rounded-2xl bg-linear-to-br from-slate-900 via-slate-900 to-blue-950 p-5 text-white shadow-lg sm:p-6" data-test="driver-header">
         <div class="flex items-center gap-4">
@@ -557,8 +559,8 @@ new #[Title('My trips')] class extends BookingRequestList {
                 <div class="flex items-start gap-3">
                     <span class="flex size-7 shrink-0 items-center justify-center rounded-md bg-green-500 text-white" aria-hidden="true">✓</span>
                     <div>
-                        <p class="font-bold text-green-800 dark:text-green-300">{{ __('Only vehicle schedules the approver has confirmed are shown') }}</p>
-                        <p class="text-xs text-green-700 dark:text-green-400">{{ __('Jobs appear on this page only after they are officially approved.') }}</p>
+                        <p class="font-bold text-green-800 dark:text-green-300">{{ __('Every job the admin team gives you is shown here straight away') }}</p>
+                        <p class="text-xs text-green-700 dark:text-green-400">{{ __('A job marked "waiting for the schedule to be confirmed" can be accepted once the approver confirms its schedule.') }}</p>
                     </div>
                 </div>
                 <span class="rounded-full bg-green-500 px-3 py-1 text-xs font-bold text-white">✓ {{ __('Approved') }}</span>
@@ -567,7 +569,7 @@ new #[Title('My trips')] class extends BookingRequestList {
                 <p class="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm text-amber-800 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-300">
                     <span aria-hidden="true">⏳</span> {{ __('Note:') }}
                     <strong>{{ __('Next day\'s trips (:date)', ['date' => $thaiShort($nextDay)]) }}</strong>
-                    {{ __('are still waiting for the approver, so they are not listed here yet.') }}
+                    {{ __('are still waiting for the approver: you can see them but accept them only after the schedule is confirmed.') }}
                 </p>
             @endif
         @elseif ($approval = $dayApproval($shownTrips))
@@ -636,6 +638,7 @@ new #[Title('My trips')] class extends BookingRequestList {
                         $stopTimes = array_filter(array_column($stops, 'time'));
                         $timeLine = ($stopTimes !== [] ? implode(' / ', $stopTimes) : $trip['departure_time']).($trip['return_time'] ? ' - '.$trip['return_time'] : '');
                         $tripDate = Date::parse($trip['travel_date']);
+                        $isAwaitingConfirmation = ! $isComplete && ! $isCancelled && $trip['schedule_review'] !== ScheduleReviewStatus::Approved;
                     @endphp
                     <article wire:key="driver-trip-{{ $trip['id'] }}" @class([
                         'rounded-2xl border border-s-4 bg-white p-5 shadow-xs sm:p-6 dark:bg-zinc-900',
@@ -659,6 +662,8 @@ new #[Title('My trips')] class extends BookingRequestList {
                                 <span class="rounded-full border border-zinc-300 bg-white px-3 py-1 text-xs font-semibold text-zinc-600 dark:border-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">{{ __('Mission completed') }}</span>
                             @elseif ($isCancelled)
                                 <span class="rounded-full border border-zinc-300 bg-zinc-100 px-3 py-1 text-xs font-semibold text-zinc-600">{{ __('Cancelled') }}</span>
+                            @elseif ($isAwaitingConfirmation)
+                                <span class="rounded-full border border-amber-200 bg-amber-50 px-3 py-1 text-xs font-semibold text-amber-700" data-test="awaiting-confirmation-{{ $trip['id'] }}">⏳ {{ __('Waiting for the schedule to be confirmed') }}</span>
                             @elseif ($isUnderway)
                                 <span class="rounded-full border border-blue-200 bg-blue-50 px-3 py-1 text-xs font-semibold text-blue-700">🚐 {{ __('On the road') }}</span>
                             @else
@@ -766,7 +771,9 @@ new #[Title('My trips')] class extends BookingRequestList {
                         {{-- Actions --}}
                         <footer class="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-dashed border-zinc-200 pt-4 dark:border-zinc-700">
                             <div class="flex flex-wrap items-center gap-2">
-                                @if ($isWaiting)
+                                @if ($isAwaitingConfirmation)
+                                    <p class="text-sm font-semibold text-amber-700 dark:text-amber-400">⏳ {{ __('You can accept this job once the approver confirms the vehicle schedule.') }}</p>
+                                @elseif ($isWaiting)
                                     <p class="text-sm font-semibold text-red-600 dark:text-red-400">⚠️ {{ __('You have not accepted this job yet (accept it before setting off)') }}</p>
                                 @elseif ($acceptedAt)
                                     <span class="rounded-full border border-blue-200 bg-blue-50 px-3 py-1 text-xs font-semibold text-blue-700 dark:border-blue-500/40 dark:bg-blue-500/10 dark:text-blue-300">
@@ -778,12 +785,14 @@ new #[Title('My trips')] class extends BookingRequestList {
                                         🚐 {{ __('Set off') }} ({{ __(':time hrs.', ['time' => $startedAt]) }})
                                     </span>
                                 @endif
-                                @if ($trip['status'] === BookingStatus::Approved)
+                                @if ($trip['status'] === BookingStatus::Approved && ! $isAwaitingConfirmation)
                                     <flux:button size="xs" variant="ghost" icon="exclamation-triangle" wire:click="startNote('{{ $trip['id'] }}')">{{ __('Note / problem') }}</flux:button>
                                 @endif
                             </div>
                             <div class="flex flex-wrap items-center gap-2">
-                                @if ($isWaiting)
+                                @if ($isAwaitingConfirmation)
+                                    <flux:button disabled data-test="accept-locked-{{ $trip['id'] }}">🔒 {{ __('Accept this job') }}</flux:button>
+                                @elseif ($isWaiting)
                                     <flux:button variant="primary" wire:click="acceptTrip('{{ $trip['id'] }}')" data-test="accept-{{ $trip['id'] }}">✓ {{ __('Accept this job') }}</flux:button>
                                     <flux:button disabled>🔒 {{ __('Set off (accept the job first)') }}</flux:button>
                                 @elseif ($isAccepted)

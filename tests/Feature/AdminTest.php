@@ -110,7 +110,7 @@ test('dispatch suggests the smallest vehicle that fits the passengers', function
         ->assertSet('vehicle', 'Toyota Fortuner · กข 1234');
 });
 
-test('a driver already on an overlapping trip cannot be dispatched again', function () {
+test('a driver already on an overlapping trip can still be given the job (one driver may take several jobs)', function () {
     $overlapping = app(BookingRequestStore::class)->create([
         'travel_date' => now()->addDays(2)->toDateString(),
         'departure_time' => '10:00',
@@ -129,10 +129,11 @@ test('a driver already on an overlapping trip cannot be dispatched again', funct
         ->set('vehicle', 'Toyota Commuter · ฮข 4821')
         ->set('driver', 'สมชาย ใจดี')
         ->call('dispatchBookingRequest')
-        ->assertHasErrors('driver')
-        ->assertSee('BK-0002');
+        ->assertHasNoErrors();
 
-    expect(app(BookingRequestStore::class)->find($overlapping['id'])['vehicle'])->toBeNull();
+    expect(app(BookingRequestStore::class)->find($overlapping['id']))
+        ->vehicle->toBe('Toyota Commuter · ฮข 4821')
+        ->driver->toBe('สมชาย ใจดี');
 });
 
 test('dispatch rejects unavailable vehicles and invalid times', function (string $field, mixed $value, string $errorField, string $rule) {

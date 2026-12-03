@@ -67,21 +67,21 @@ test('the today tab shows only today\'s trips with who approved the schedule', f
         ->assertDontSee(['BK-0002', 'BK-0007']);
 });
 
-test('the next day tab says when its schedule is still waiting for the approver', function () {
+test('the next day tab shows a job as soon as it is assigned, locked until its schedule is approved', function () {
     $store = app(BookingRequestStore::class);
     $store->assign('BK-0005', auth()->user(), 'Hyundai H-1 · งจ 9012', 'สมชาย ใจดี', '10:00', '15:30');
 
     Livewire::test('pages::driver.index', ['tab' => 'next'])
-        ->assertSeeHtml('data-test="next-day-waiting"')
-        ->assertSee('ฉบับร่าง (แอดมินยังไม่ส่งตรวจ)')
-        ->assertDontSee('BK-0005');
+        ->assertSee(['BK-0005', 'รอยืนยันตาราง'])
+        ->assertSeeHtml(['data-test="awaiting-confirmation-BK-0005"', 'data-test="accept-locked-BK-0005"'])
+        ->assertDontSeeHtml('data-test="accept-BK-0005"');
 
     $store->submitSchedule('BK-0005', auth()->user());
     $store->approveSchedule('BK-0005', auth()->user());
 
     Livewire::test('pages::driver.index', ['tab' => 'next'])
-        ->assertDontSeeHtml('data-test="next-day-waiting"')
-        ->assertSee('BK-0005');
+        ->assertDontSeeHtml('data-test="awaiting-confirmation-BK-0005"')
+        ->assertSeeHtml('data-test="accept-BK-0005"');
 });
 
 test('a driver whose name matches the signed-in user sees their own trips', function () {
@@ -235,7 +235,7 @@ test('reassigning a trip to another driver resets its progress and needs a new s
         ->set('driverId', 'DR-001')
         ->assertDontSee('BK-0002')
         ->set('driverId', 'DR-004')
-        ->assertDontSee('BK-0002');
+        ->assertSeeHtml('data-test="accept-locked-BK-0002"');
 
     app(BookingRequestStore::class)->submitSchedule('BK-0002', auth()->user());
     app(BookingRequestStore::class)->approveSchedule('BK-0002', auth()->user());
@@ -245,10 +245,10 @@ test('reassigning a trip to another driver resets its progress and needs a new s
         ->assertSee('BK-0002');
 });
 
-test('a trip whose schedule is not approved yet is hidden from its driver', function () {
+test('a trip whose schedule is not approved yet is shown to its driver but cannot be accepted', function () {
     Livewire::test('pages::driver.index', ['tab' => 'all'])
         ->set('driverId', 'DR-003')
-        ->assertDontSee('BK-0009')
+        ->assertSeeHtml(['data-test="awaiting-confirmation-BK-0009"', 'data-test="accept-locked-BK-0009"'])
         ->call('acceptTrip', 'BK-0009')
         ->assertNotFound();
 });

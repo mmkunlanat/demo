@@ -109,7 +109,7 @@ test('the full loop: send, return with a comment, fix, send again, approve and r
 
     Livewire::test('pages::driver.index', ['tab' => 'all'])
         ->set('driverId', 'DR-004')
-        ->assertDontSee('BK-0005');
+        ->assertSeeHtml(['data-test="awaiting-confirmation-BK-0005"', 'data-test="accept-locked-BK-0005"']);
 
     Livewire::test('pages::approver.index', ['tab' => 'schedules'])
         ->assertSee(['BK-0005', __('Round :round', ['round' => 2])])
@@ -130,6 +130,44 @@ test('the full loop: send, return with a comment, fix, send again, approve and r
     Livewire::test('pages::driver.index', ['tab' => 'all'])
         ->set('driverId', 'DR-004')
         ->assertSee('BK-0005');
+});
+
+test('a day returned for changes can be fixed on the vehicle schedule and sent back to the approver', function () {
+    $date = travelDateOf('BK-0010');
+
+    expect(reviewStatusOf('BK-0010'))->toBe(ScheduleReviewStatus::ChangesRequested);
+
+    Livewire::withQueryParams(['date' => $date])
+        ->test('pages::approver.schedules')
+        ->assertSet('dayStatus', 'returned')
+        ->call('editSheetCell', 'trip:BK-0010', 'booker', 'วิภา แก้ไขแล้ว')
+        ->call('startScheduleSubmission')
+        ->assertSee(['BK-0010', 'ส่งตารางงานรถให้หัวหน้าฝ่ายแอดมินตรวจสอบ?'])
+        ->set('scheduleNote', 'แก้ไขตามที่แจ้งแล้ว')
+        ->call('submitSchedules')
+        ->assertHasNoErrors()
+        ->assertSet('dayStatus', 'pending');
+
+    $trip = app(BookingRequestStore::class)->find('BK-0010');
+
+    expect($trip['schedule_review'])->toBe(ScheduleReviewStatus::PendingReview)
+        ->and($trip['requester_name'])->toBe('วิภา แก้ไขแล้ว')
+        ->and(collect($trip['review_log'])->last()['note'])->toBe('แก้ไขตามที่แจ้งแล้ว')
+        ->and(app(BookingRequestStore::class)->activeSchedules(ScheduleReviewStatus::ChangesRequested))->toBe([]);
+
+    Livewire::test('pages::approver.index', ['tab' => 'schedules'])
+        ->assertSeeHtml('data-test="review-day-'.$date.'"')
+        ->assertSee(['BK-0010', 'วิภา แก้ไขแล้ว']);
+});
+
+test('a returned day can be sent back even when only notes on the sheet were changed', function () {
+    Livewire::withQueryParams(['date' => travelDateOf('BK-0010')])
+        ->test('pages::approver.schedules')
+        ->call('startScheduleSubmission')
+        ->call('submitSchedules')
+        ->assertHasNoErrors();
+
+    expect(reviewStatusOf('BK-0010'))->toBe(ScheduleReviewStatus::PendingReview);
 });
 
 test('the admin can save an assignment and send it for review in one step', function () {
