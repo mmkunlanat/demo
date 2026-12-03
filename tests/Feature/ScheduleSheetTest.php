@@ -483,7 +483,7 @@ test('the requests tab badge counts the requests still waiting for approval or a
         ->assertSet('requestsNeedingAction', 3);
 });
 
-test('a blank row can be added, given a vehicle, filled with a booker job, and is then used up', function () {
+test('a blank row can be added, given a vehicle, filled with booker jobs that stay in it', function () {
     approveByDepartmentHead('BK-0005');
     $travelDate = app(BookingRequestStore::class)->find('BK-0005')['travel_date'];
 
@@ -508,10 +508,16 @@ test('a blank row can be added, given a vehicle, filled with a booker job, and i
         ->assertSet('targetExtraRow', $first)
         ->call('pickAllStops', 'BK-0005')
         ->call('pullPickedStops')
-        ->assertHasNoErrors();
+        ->assertHasNoErrors()
+        ->assertSeeHtml(['data-test="job-lines-BK-0005"', 'data-test="booker-request-'.$first.'-BK-0005"'])
+        ->assertSet('sheetRows', fn (array $rows): bool => collect($rows)->firstWhere('extra', $first)['trip']['id'] === 'BK-0005'
+            && collect($rows)->firstWhere('vehicle.id', 'VH-004')['trip'] === null);
 
     expect(app(BookingRequestStore::class)->find('BK-0005')['vehicle'])->toBe('Hyundai H-1 · งจ 9012')
-        ->and(app(ScheduleSheetStore::class)->extraRows($travelDate))->toBe([]);
+        ->and(app(ScheduleSheetStore::class)->extraRows($travelDate)[0]['trips'])->toBe(['BK-0005']);
+
+    $component->call('unassignRow', 'BK-0005')
+        ->assertSeeHtml('data-test="extra-row-'.$first.'"');
 });
 
 test('the drivers\' status panel shows only once the day is approved, with finished and running vehicles', function () {
@@ -878,4 +884,106 @@ test('several booker jobs can be added to one vehicle, each running at the time 
         ->driver->toBe('ธีระ บุญมา')
         ->departure_time->toBe('13:30')
         ->return_time->toBeNull();
+});
+
+test('jobs added to a vehicle\'s row follow on after its first job in the same row, on that row\'s day', function () {
+    approveByDepartmentHead('BK-0005');
+    $store = app(BookingRequestStore::class);
+
+    Livewire::test('pages::approver.schedules')
+        ->call('pickRequestFor', 'Toyota Fortuner · กข 1234')
+        ->set('pickTab', 'waiting')
+        ->call('pickAllStops', 'BK-0005')
+        ->call('pullPickedStops')
+        ->assertHasNoErrors()
+        ->assertSeeHtml(['data-test="job-lines-BK-0008"', 'data-test="job-line-3"', 'data-test="time-cell-BK-0005"', 'data-test="booker-cell-BK-0005"'])
+        ->assertDontSeeHtml('data-test="job-lines-BK-0005"')
+        ->assertSet('sheetRows', fn (array $rows): bool => collect($rows)->where('vehicle.id', 'VH-002')->count() === 1);
+
+    $this->get(route('approver.schedules'))
+        ->assertSeeInOrder(['1.', 'บจก. สยามพาณิชย์ (สีลม)', '2.', 'ศูนย์ประชุมสิริกิติ์', '3.', 'บจก. ไทยเอ็กซ์โป (บางนา)']);
+
+    expect($store->find('BK-0005'))
+        ->travel_date->toBe(now()->toDateString())
+        ->vehicle->toBe('Toyota Fortuner · กข 1234')
+        ->driver->toBe('สมชาย ใจดี');
+});
+
+test('a vehicle and driver busy or on the road today can be given jobs on the next day, where the vehicle starts free', function () {
+    approveByDepartmentHead('BK-0005');
+    $store = app(BookingRequestStore::class);
+    $store->advanceTrip('BK-0008', TripProgress::Accepted, null, 'สมชาย ใจดี');
+    $store->advanceTrip('BK-0008', TripProgress::EnRoute, null, 'สมชาย ใจดี');
+    app(ScheduleSheetStore::class)->setVehicleStatus(now()->toDateString(), 'VH-002', 'busy');
+    $tomorrow = $store->find('BK-0005')['travel_date'];
+
+    Livewire::test('pages::approver.schedules')
+        ->assertSet('vehicleDayStates', fn (array $states): bool => $states['Toyota Fortuner · กข 1234'] === 'busy');
+
+    Livewire::withQueryParams(['date' => $tomorrow])
+        ->test('pages::approver.schedules')
+        ->assertSet('vehicleDayStates', fn (array $states): bool => $states['Toyota Fortuner · กข 1234'] === 'free')
+        ->call('pickRequestFor', 'Toyota Fortuner · กข 1234')
+        ->call('pickAllStops', 'BK-0005')
+        ->call('pullPickedStops')
+        ->call('editSheetCell', 'trip:BK-0005', 'driver', 'สมชาย ใจดี')
+        ->assertHasNoErrors();
+
+    expect($store->find('BK-0005'))
+        ->travel_date->toBe($tomorrow)
+        ->vehicle->toBe('Toyota Fortuner · กข 1234')
+        ->driver->toBe('สมชาย ใจดี');
+});
+
+test('changing the vehicle of a row keeps the row in its place on the sheet', function () {
+    $rowIndexOf = fn (array $rows, string $tripId): int|false => collect($rows)->search(fn (array $row): bool => ($row['trip']['id'] ?? null) === $tripId);
+
+    $component = Livewire::test('pages::approver.schedules');
+    $before = $rowIndexOf($component->get('sheetRows'), 'BK-0008');
+
+    $component->call('editSheetCell', 'trip:BK-0008', 'plate', 'งจ 9012')
+        ->assertHasNoErrors();
+
+    $rows = Livewire::test('pages::approver.schedules')->get('sheetRows');
+
+    expect(app(BookingRequestStore::class)->find('BK-0008')['vehicle'])->toBe('Hyundai H-1 · งจ 9012')
+        ->and($rowIndexOf($rows, 'BK-0008'))->toBe($before)
+        ->and($rows[$before]['vehicle']['id'])->toBe('VH-004')
+        ->and(collect($rows)->firstWhere('vehicle.id', 'VH-002')['trip'])->toBeNull();
+});
+
+test('on the next day a vehicle busy or on the road today can be picked for a row, and the choice sticks', function () {
+    $store = app(BookingRequestStore::class);
+    $store->correctTrip('BK-0008', ['vehicle' => 'Hyundai H-1 · งจ 9012'], auth()->user());
+    $store->advanceTrip('BK-0008', TripProgress::Accepted, null, 'สมชาย ใจดี');
+    $store->advanceTrip('BK-0008', TripProgress::EnRoute, null, 'สมชาย ใจดี');
+    app(ScheduleSheetStore::class)->setVehicleStatus(now()->toDateString(), 'VH-004', 'busy');
+    $tomorrow = $store->find('BK-0009')['travel_date'];
+
+    $component = Livewire::withQueryParams(['date' => $tomorrow])->test('pages::approver.schedules');
+    $before = collect($component->get('sheetRows'))->search(fn (array $row): bool => ($row['trip']['id'] ?? null) === 'BK-0009');
+
+    $component->assertSet('vehicleDayStates', fn (array $states): bool => $states['Hyundai H-1 · งจ 9012'] === 'free')
+        ->call('editSheetCell', 'trip:BK-0009', 'plate', 'Hyundai H-1 · งจ 9012')
+        ->assertSeeHtml('data-display="งจ 9012 (')
+        ->assertSet('sheetRows', fn (array $rows): bool => ($rows[$before]['trip']['id'] ?? null) === 'BK-0009' && $rows[$before]['vehicle']['id'] === 'VH-004');
+
+    expect($store->find('BK-0009')['vehicle'])->toBe('Hyundai H-1 · งจ 9012');
+});
+
+test('a row with several jobs and one driver moves to another vehicle in one go', function () {
+    approveByDepartmentHead('BK-0005');
+    $store = app(BookingRequestStore::class);
+    $tomorrow = $store->find('BK-0009')['travel_date'];
+
+    Livewire::withQueryParams(['date' => $tomorrow])
+        ->test('pages::approver.schedules')
+        ->call('pickRequestFor', 'Toyota Commuter · ฮข 4821')
+        ->call('pickAllStops', 'BK-0005')
+        ->call('pullPickedStops')
+        ->call('editSheetCell', 'trip:BK-0009', 'plate', 'งจ 9012')
+        ->assertHasNoErrors();
+
+    expect($store->find('BK-0009'))->vehicle->toBe('Hyundai H-1 · งจ 9012')->driver->toBe('อนุชา แก้วมณี')
+        ->and($store->find('BK-0005'))->vehicle->toBe('Hyundai H-1 · งจ 9012')->driver->toBe('อนุชา แก้วมณี');
 });

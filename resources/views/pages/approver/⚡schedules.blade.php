@@ -29,7 +29,7 @@ use Livewire\Attributes\Url;
  * @phpstan-import-type Vehicle from VehicleStore
  * @phpstan-import-type ScheduleSheetRow from ScheduleSheetStore
  *
- * @property-read list<array{vehicle: Vehicle, trip: BookingRequest|null}> $sheetRows
+ * @property-read list<array{vehicle: Vehicle|null, trip: BookingRequest|null, trips: list<BookingRequest>, extra: ?string}> $sheetRows
  * @property-read list<BookingRequest> $dayTrips
  * @property-read array<string, ScheduleSheetRow> $sheetNotes
  * @property-read string $dayStatus
@@ -44,7 +44,7 @@ use Livewire\Attributes\Url;
  * @property-read list<Vehicle> $hiddenVehicles
  * @property-read array<'pending_review'|'approved'|'changes_requested', array{by: ?string, at: string, note: ?string}> $dayReview
  * @property-read string $sendForReviewLabel
- * @property-read list<array{id: string, vehicle: Vehicle|null}> $extraRows
+ * @property-read list<array{id: string, vehicle: Vehicle|null, trips: list<string>}> $extraRows
  * @property-read list<array{date: string, note: ?string, by: ?string}> $returnedDays
  * @property-read int $requestsNeedingAction
  * @property-read list<BookingRequest> $pickableRequests
@@ -224,29 +224,41 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
     }
 
     /**
-     * One row per fleet vehicle; a vehicle with several trips that day gets a row per trip.
+     * One row per fleet vehicle. Every trip of the day on a vehicle shares its row: the first one
+     * leads it ("trip") and the job lines of all of them ("trips") follow on, numbered 1, 2, 3 …
+     * Rows the dispatcher added ("extra": their id) come last and keep the jobs put into them.
      *
-     * @return list<array{vehicle: Vehicle, trip: BookingRequest|null}>
+     * @return list<array{vehicle: Vehicle|null, trip: BookingRequest|null, trips: list<BookingRequest>, extra: ?string}>
      */
     #[Computed]
     public function sheetRows(): array
     {
         $rows = [];
+        $dayTrips = collect($this->dayTrips)->keyBy('id');
+        $claimed = array_merge([], ...array_column($this->extraRows, 'trips'));
 
-        foreach (app(VehicleStore::class)->all() as $vehicle) {
-            $trips = array_values(array_filter($this->dayTrips, fn (array $trip): bool => $trip['vehicle'] === $vehicle['label']));
+        foreach ($this->vehiclesInRowOrder($this->scheduleDate) as $vehicle) {
+            $trips = array_values(array_filter($this->dayTrips, fn (array $trip): bool => $trip['vehicle'] === $vehicle['label'] && ! in_array($trip['id'], $claimed, true)));
 
             if ($trips === []) {
                 if (! ($this->sheetNotes[$vehicle['id']]['hidden'] ?? false)) {
-                    $rows[] = ['vehicle' => $vehicle, 'trip' => null];
+                    $rows[] = ['vehicle' => $vehicle, 'trip' => null, 'trips' => [], 'extra' => null];
                 }
 
                 continue;
             }
 
-            foreach ($trips as $trip) {
-                $rows[] = ['vehicle' => $vehicle, 'trip' => $trip];
-            }
+            $trips = $this->inPlacementOrder($trips);
+            $rows[] = ['vehicle' => $vehicle, 'trip' => $trips[0], 'trips' => $trips, 'extra' => null];
+        }
+
+        $fleet = collect(app(VehicleStore::class)->all())->keyBy('label');
+
+        foreach ($this->extraRows as $extraRow) {
+            $trips = $this->inPlacementOrder(array_values(array_filter(array_map(fn (string $id): ?array => $dayTrips->get($id), $extraRow['trips']))));
+            $vehicle = $trips === [] ? $extraRow['vehicle'] : ($fleet->get($trips[0]['vehicle']) ?? $extraRow['vehicle']);
+
+            $rows[] = ['vehicle' => $vehicle, 'trip' => $trips[0] ?? null, 'trips' => $trips, 'extra' => $extraRow['id']];
         }
 
         return $rows;
@@ -296,7 +308,7 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
     /**
      * Blank rows added with "Add vehicle / new row" at the end of the day's sheet, with their chosen vehicle.
      *
-     * @return list<array{id: string, vehicle: Vehicle|null}>
+     * @return list<array{id: string, vehicle: Vehicle|null, trips: list<string>}>
      */
     #[Computed]
     public function extraRows(): array
@@ -306,6 +318,7 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
         return array_map(fn (array $row): array => [
             'id' => $row['id'],
             'vehicle' => $row['vehicle'] === null ? null : $fleet->get($row['vehicle']),
+            'trips' => $row['trips'],
         ], app(ScheduleSheetStore::class)->extraRows($this->scheduleDate));
     }
 
@@ -436,15 +449,15 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
     }
 
     /**
-     * After a job is placed: a blank row it was pulled onto is used up, and when it was placed from
+     * After a job is placed: a row the dispatcher added keeps the job it was pulled onto, and when it was placed from
      * the requests tab the sheet of its day opens with the row flashing.
      */
     protected function afterPlacing(string $tripId): void
     {
         if ($this->targetExtraRow !== null) {
-            app(ScheduleSheetStore::class)->removeExtraRow($this->scheduleDate, $this->targetExtraRow);
+            app(ScheduleSheetStore::class)->attachTripToExtraRow($this->scheduleDate, $this->targetExtraRow, $tripId);
             $this->targetExtraRow = null;
-            unset($this->extraRows);
+            unset($this->extraRows, $this->sheetRows);
         }
 
         if ($this->jumpToSheetAfterDispatch && ($trip = app(BookingRequestStore::class)->find($tripId)) !== null) {
@@ -1049,7 +1062,15 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
             return;
         }
 
-        $this->dispatchRequest($this->splitPickedStops()['id']);
+        $part = $this->splitPickedStops();
+
+        // Jobs pulled onto a vehicle's row run on the day of the sheet they were added to.
+        if ($this->targetVehicle !== null && $part['travel_date'] !== $this->scheduleDate) {
+            app(BookingRequestStore::class)->changeTravelDate($part['id'], $this->scheduleDate, auth()->user());
+            $this->refreshBookingRequests();
+        }
+
+        $this->dispatchRequest($part['id']);
     }
 
     /**
@@ -1151,6 +1172,7 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
         $driver = $this->driverForPlacement($trip, $vehicleLabel);
 
         app(BookingRequestStore::class)->assign($id, auth()->user(), $vehicleLabel, $driver, $trip['departure_time'], $trip['return_time'], $trip['status_note']);
+        app(ScheduleSheetStore::class)->rememberTripPlaced($trip['travel_date'], $id);
 
         $this->refreshBookingRequests();
         $this->afterPlacing($id);
@@ -1179,11 +1201,13 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
 
     /**
      * Why a driver on file cannot take a job on this vehicle: they cannot drive now, or they are on
-     * another vehicle at an overlapping time. Jobs on the same vehicle and names typed by hand pass.
+     * another vehicle at an overlapping time. Jobs on the same vehicle, jobs moving with this one
+     * ($movingTogether: trip ids) and names typed by hand pass.
      *
      * @param  BookingRequest  $trip
+     * @param  list<string>  $movingTogether
      */
-    protected function driverProblem(array $trip, string $vehicleLabel, string $driverName, string $departureTime, ?string $returnTime): ?string
+    protected function driverProblem(array $trip, string $vehicleLabel, string $driverName, string $departureTime, ?string $returnTime, array $movingTogether = []): ?string
     {
         $driver = app(DriverStore::class)->findByName($driverName);
 
@@ -1197,6 +1221,7 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
 
         foreach ($this->bookingRequests as $other) {
             $overlaps = $other['id'] !== $trip['id']
+                && ! in_array($other['id'], $movingTogether, true)
                 && $other['status'] === BookingStatus::Approved
                 && $other['travel_date'] === $trip['travel_date']
                 && $other['driver'] === $driverName
@@ -1259,15 +1284,99 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
      */
     public function clearItinerary(string $id): void
     {
-        $trip = $this->selectBookingRequestOrFail($id);
+        $rowTrips = $this->rowTripsOf($this->selectBookingRequestOrFail($id));
 
-        if ($this->isTripEditable($trip)) {
-            $this->unassignTrip($id);
+        if (array_filter($rowTrips, fn (array $rowTrip): bool => ! $this->isTripEditable($rowTrip)) === []) {
+            $this->unassignRow($id);
 
             return;
         }
 
         $this->toggleMissions($id);
+    }
+
+    /**
+     * 🗑️ on a vehicle's row: take every job on it the driver has not accepted yet off the vehicle.
+     */
+    public function unassignRow(string $id): void
+    {
+        $rowTrips = array_values(array_filter($this->rowTripsOf($this->selectBookingRequestOrFail($id)), fn (array $rowTrip): bool => $this->isTripEditable($rowTrip)));
+
+        abort_if($rowTrips === [], 403);
+
+        foreach ($rowTrips as $rowTrip) {
+            app(BookingRequestStore::class)->unassign($rowTrip['id'], auth()->user());
+        }
+
+        $this->refreshBookingRequests();
+
+        Flux::toast(variant: 'warning', text: __(':id went back to the requests waiting for a vehicle. Add it again with "Booker jobs".', ['id' => implode(', ', array_column($rowTrips, 'id'))]));
+    }
+
+    /**
+     * The trips sharing a trip's row on the sheet: those on the same vehicle that day, in row order.
+     *
+     * @param  BookingRequest  $trip
+     * @return list<BookingRequest>
+     */
+    protected function rowTripsOf(array $trip): array
+    {
+        if ($trip['vehicle'] === null) {
+            return [$trip];
+        }
+
+        if ($trip['travel_date'] === $this->scheduleDate) {
+            foreach ($this->sheetRows as $row) {
+                if (in_array($trip['id'], array_column($row['trips'], 'id'), true)) {
+                    return $row['trips'];
+                }
+            }
+        }
+
+        $rowTrips = array_values(array_filter(
+            $this->bookingRequests,
+            fn (array $other): bool => $other['travel_date'] === $trip['travel_date']
+                && $other['vehicle'] === $trip['vehicle']
+                && in_array($other['status'], [BookingStatus::Approved, BookingStatus::Completed], true),
+        ));
+
+        return $rowTrips === [] ? [$trip] : $this->inPlacementOrder($rowTrips);
+    }
+
+    /**
+     * Trips of one row in the order they were put on the vehicle, so jobs added later follow on after
+     * the ones already there. The order is kept per day and does not change when a vehicle, driver or
+     * time is edited; trips placed before it was kept come first, earliest departure first.
+     *
+     * @param  list<BookingRequest>  $trips
+     * @return list<BookingRequest>
+     */
+    protected function inPlacementOrder(array $trips): array
+    {
+        $orders = [];
+        $sortKey = function (array $trip) use (&$orders): array {
+            $orders[$trip['travel_date']] ??= array_flip(app(ScheduleSheetStore::class)->tripOrder($trip['travel_date']));
+            $position = $orders[$trip['travel_date']][$trip['id']] ?? null;
+
+            return $position === null ? [0, $trip['departure_time'], $trip['id']] : [1, sprintf('%06d', $position), $trip['id']];
+        };
+
+        usort($trips, fn (array $first, array $second): int => $sortKey($first) <=> $sortKey($second));
+
+        return $trips;
+    }
+
+    /**
+     * The fleet in the order of the day's rows: the order kept for the day, then the rest in fleet order.
+     *
+     * @return list<Vehicle>
+     */
+    protected function vehiclesInRowOrder(string $date): array
+    {
+        $fleet = collect(app(VehicleStore::class)->all())->keyBy('id');
+        $kept = array_values(array_filter(app(ScheduleSheetStore::class)->rowOrder($date), fn (string $id): bool => $fleet->has($id)));
+
+        return [...array_map(fn (string $id): array => $fleet->get($id), $kept), ...$fleet->except($kept)->values()->all()];
     }
 
     /**
@@ -1554,7 +1663,9 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
         abort_if(mb_strlen($value) > 255, 422);
 
         match ($kind) {
-            'trip' => $this->editTripCell($id, $field, $value),
+            'trip' => $field === 'plate' ? $this->moveRowToVehicle($id, $value) : (in_array($field, ['code', 'driver'], true)
+                ? array_map(fn (array $rowTrip) => $this->editTripCell($rowTrip['id'], $field, $value), $this->rowTripsOf($this->selectBookingRequestOrFail($id)))
+                : $this->editTripCell($id, $field, $value)),
             'vehicle' => abort_if(app(VehicleStore::class)->find($id) === null, 404),
             'extra' => $this->editExtraRowCell($id, $field, $value),
             default => abort(404),
@@ -1568,6 +1679,74 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
         }
 
         unset($this->sheetCellTexts);
+    }
+
+    /**
+     * A plate typed or picked on a trip row: a fleet vehicle takes every job of the row at once, and
+     * the row keeps its place on the sheet (it swaps places with the new vehicle's empty row; an added
+     * row simply takes the new vehicle). Any other text is kept as the plate shown on the row.
+     */
+    protected function moveRowToVehicle(string $id, string $value): void
+    {
+        $trip = $this->selectBookingRequestOrFail($id);
+
+        abort_unless(in_array($trip['status'], [BookingStatus::Approved, BookingStatus::Completed], true) && $trip['vehicle'] !== null, 403);
+
+        $sheet = app(ScheduleSheetStore::class);
+        $rowTrips = $this->rowTripsOf($trip);
+        $target = $this->findFleetVehicle($value);
+
+        foreach ($rowTrips as $rowTrip) {
+            $sheet->setCellText($this->scheduleDate, 'trip:'.$rowTrip['id'], 'plate', $target === null ? $value : null);
+        }
+
+        unset($this->sheetCellTexts);
+
+        if ($target === null || $target['label'] === $trip['vehicle']) {
+            return;
+        }
+
+        $movingIds = array_column($rowTrips, 'id');
+
+        foreach ($rowTrips as $rowTrip) {
+            $problem = $this->vehicleProblem($rowTrip, $target['label'])
+                ?? ($rowTrip['status'] === BookingStatus::Approved
+                    ? $this->driverProblem($rowTrip, $target['label'], (string) $rowTrip['driver'], $rowTrip['departure_time'], $rowTrip['return_time'], $movingIds)
+                    : null);
+
+            if ($problem !== null) {
+                Flux::toast(variant: 'danger', text: $rowTrip['id'].': '.$problem);
+
+                return;
+            }
+        }
+
+        $row = collect($this->sheetRows)->first(fn (array $sheetRow): bool => in_array($trip['id'], array_column($sheetRow['trips'], 'id'), true));
+        $targetRow = collect($this->sheetRows)->first(fn (array $sheetRow): bool => $sheetRow['extra'] === null && ($sheetRow['vehicle']['id'] ?? null) === $target['id']);
+        $isJoiningTargetRow = ($row['extra'] ?? null) === null && $targetRow !== null && $targetRow['trip'] !== null;
+
+        foreach ($rowTrips as $rowTrip) {
+            app(BookingRequestStore::class)->correctTrip($rowTrip['id'], ['vehicle' => $target['label']], auth()->user());
+        }
+
+        if (($row['extra'] ?? null) !== null) {
+            $sheet->setExtraRowVehicle($trip['travel_date'], $row['extra'], $target['label']);
+        } elseif (! $isJoiningTargetRow && ($from = app(VehicleStore::class)->findByLabel((string) $trip['vehicle'])) !== null) {
+            $order = array_column($this->vehiclesInRowOrder($trip['travel_date']), 'id');
+            $fromIndex = array_search($from['id'], $order, true);
+            $targetIndex = array_search($target['id'], $order, true);
+
+            if ($fromIndex !== false && $targetIndex !== false) {
+                [$order[$fromIndex], $order[$targetIndex]] = [$order[$targetIndex], $order[$fromIndex]];
+                $sheet->setRowOrder($trip['travel_date'], $order);
+            }
+        }
+
+        $this->refreshBookingRequests();
+
+        Flux::toast(variant: 'success', text: $isJoiningTargetRow
+            ? __('The jobs joined the row of :plate, which already has jobs on this day.', ['plate' => $target['plate']])
+            : __('Request :id updated. Send the schedule for review when it is ready.', ['id' => implode(', ', $movingIds)]));
     }
 
     /**
@@ -2290,350 +2469,11 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
                     </thead>
                     <tbody>
                         @foreach ($this->sheetRows as $row)
-                            @php
-                                $vehicle = $row['vehicle'];
-                                $trip = $row['trip'];
-                                $note = $this->sheetNotes[$vehicle['id']] ?? ScheduleSheetStore::EMPTY_ROW;
-                                $rowColor = $note['color'] ? $rowColors[$note['color']] : '';
-                                $isLastRowOfVehicle = ($this->sheetRows[$loop->index + 1]['vehicle']['id'] ?? null) !== $vehicle['id'];
-                                $rowKey = $vehicle['id'].'-'.($trip['id'] ?? 'empty');
-                                $isApprovedTrip = $trip !== null && $trip['status'] === BookingStatus::Approved;
-                                $isEditableTrip = $trip !== null && $this->isTripEditable($trip);
-                                $plateWithType = fn (array $fleetVehicle): string => $fleetVehicle['plate'].' ('.$fleetVehicle['type']->label().')';
-                                $plateBackground = match ($note['plate_color'] ?? null) {
-                                    'yellow' => 'bg-[#ffff99] dark:bg-yellow-500/30',
-                                    'green' => 'bg-[#bbf7d0] dark:bg-green-500/30',
-                                    'white' => 'bg-white dark:bg-zinc-900',
-                                    default => $plateColors[$vehicle['type']->value] ?? '',
-                                };
-                                $vehicleState = $this->vehicleDayStates[$vehicle['label']] ?? 'free';
-                                $isMarkedBusy = ($note['vehicle_status'] ?? null) === 'busy';
-                                $plateOptions = array_values(array_map(
-                                    fn (array $fleetVehicle): array => $plateOption($fleetVehicle, $vehicle['label']),
-                                    array_filter($fleetForSelect, fn (array $fleetVehicle): bool => $fleetVehicle['label'] === $vehicle['label'] || in_array($fleetVehicle['label'], $assignableVehicleLabels, true)),
-                                ));
-                                $cellRowKey = $trip ? 'trip:'.$trip['id'] : 'vehicle:'.$vehicle['id'];
-                                $cellTexts = $this->sheetCellTexts[$cellRowKey] ?? [];
-                                $rowDriver = (string) ($trip['driver'] ?? ($cellTexts['driver'] ?? ''));
-                                $driverChoices = array_values(array_unique(array_filter([$rowDriver, ...$assignableDriverNames], fn (string $name): bool => $name !== '' && isset($this->driverCodes[$name]))));
-                                $driverCodeDisplay = $cellTexts['code'] ?? ($trip ? ($this->driverCodes[$rowDriver] ?? '#N/A') : '');
-                                $rowTime = $trip ? $clock($trip['departure_time']).($trip['return_time'] ? ' / '.$clock($trip['return_time']) : '') : ($cellTexts['time'] ?? '');
-                                $rowDepartment = $trip ? (string) ($this->departmentCode($trip['requester_department']) ?? '') : ($cellTexts['department'] ?? '');
-                                $rowBooker = $trip ? 'K.'.$trip['requester_name'] : ($cellTexts['booker'] ?? '');
-                            @endphp
-                            @php
-                                $isHighlighted = $trip !== null && $highlightTrip === $trip['id'];
-                            @endphp
-                            <tr
-                                wire:key="sheet-row-{{ $rowKey }}"
-                                @class(['text-center', 'outline-4 -outline-offset-2 outline-amber-400' => $isHighlighted])
-                                @if ($isHighlighted)
-                                    x-data="{ flashing: true }"
-                                    x-init="$el.scrollIntoView({ behavior: 'smooth', block: 'center' }); setTimeout(() => flashing = false, 3500)"
-                                    x-bind:class="flashing && 'flash-row-highlight animate-pulse bg-amber-100'"
-                                    data-highlighted="{{ $trip['id'] }}"
-                                @endif
-                                data-test="sheet-row"
-                            >
-                                <td class="border border-zinc-800 px-2 py-4 font-bold dark:border-zinc-600 {{ $rowColor }}">{{ $loop->iteration }}</td>
-
-                                {{-- Plate (type): type freely or pick a vehicle --}}
-                                <td class="border border-zinc-800 px-2 py-2 font-bold text-zinc-900 dark:border-zinc-600 dark:text-white {{ $plateBackground }}" title="{{ $vehicle['model'] }}" data-test="plate-{{ $rowKey }}">
-                                    <x-admin.sheet-combobox
-                                        wire:key="plate-picker-{{ $rowKey }}-{{ md5($vehicle['label'].($cellTexts['plate'] ?? '')) }}"
-                                        :options="$plateOptions"
-                                        :value="$vehicle['label']"
-                                        :display="$cellTexts['plate'] ?? $plateWithType($vehicle)"
-                                        :placeholder="__('Type or choose a plate')"
-                                        action="editSheetCell"
-                                        :arguments="[$cellRowKey, 'plate']"
-                                        :label="$trip ? __('Vehicle for :id', ['id' => $trip['id']]) : __('Licence plate')"
-                                        input-class="font-bold"
-                                        free-text
-                                        data-test="plate-picker-{{ $trip['id'] ?? $vehicle['id'] }}"
-                                    />
-                                    @if ($isMarkedBusy)
-                                        <span class="mt-0.5 block text-[11px] font-semibold text-red-600 print:hidden" data-test="marked-busy-{{ $vehicle['id'] }}">🔴 {{ __('Busy') }}</span>
-                                    @endif
-                                </td>
-
-                                {{-- Driver code: picking a code picks that driver --}}
-                                <td class="border border-zinc-800 px-2 py-2 font-semibold dark:border-zinc-600 {{ $rowColor }}">
-                                    <x-admin.sheet-combobox
-                                        wire:key="code-picker-{{ $rowKey }}-{{ md5($driverCodeDisplay.$rowDriver) }}"
-                                        :options="array_map(fn (string $driverName): array => ['value' => $driverName, 'label' => $this->driverCodes[$driverName] ?? '#N/A', 'hint' => $driverName], $driverChoices)"
-                                        :value="$rowDriver"
-                                        :display="$driverCodeDisplay"
-                                        placeholder="#N/A"
-                                        action="editSheetCell"
-                                        :arguments="[$cellRowKey, 'code']"
-                                        :label="$trip ? __('Driver code for :id', ['id' => $trip['id']]) : __('Code')"
-                                        input-class="font-semibold"
-                                        free-text
-                                        data-test="driver-code-{{ $trip['id'] ?? $vehicle['id'] }}"
-                                    />
-                                </td>
-
-                                {{-- Driver: type any name (e.g. from outside) or pick one on file --}}
-                                <td class="border border-zinc-800 px-2 py-2 font-semibold dark:border-zinc-600 {{ $rowColor }}">
-                                    <x-admin.sheet-combobox
-                                        wire:key="driver-picker-{{ $rowKey }}-{{ md5($rowDriver) }}"
-                                        :options="array_map(fn (string $driverName): array => ['value' => $driverName, 'label' => $driverName, 'hint' => __('Code :code', ['code' => $this->driverCodes[$driverName] ?? '#N/A'])], $driverChoices)"
-                                        :value="$rowDriver"
-                                        :display="$rowDriver"
-                                        :placeholder="__('Choose driver')"
-                                        action="editSheetCell"
-                                        :arguments="[$cellRowKey, 'driver']"
-                                        :label="$trip ? __('Driver for :id', ['id' => $trip['id']]) : __('Vehicle driver')"
-                                        input-class="font-semibold"
-                                        free-text
-                                        data-test="driver-picker-{{ $trip['id'] ?? $vehicle['id'] }}"
-                                    />
-                                </td>
-
-                                {{-- Time, department and booker: typed straight into the cell --}}
-                                <td @class(['border border-zinc-800 px-2 py-2 font-semibold dark:border-zinc-600', 'time-bg-pink bg-pink-200 dark:bg-pink-500/30' => $note['time_pink'] ?? false, $rowColor => ! ($note['time_pink'] ?? false)]) data-test="time-{{ $rowKey }}">
-                                    <x-admin.sheet-combobox
-                                        wire:key="time-cell-{{ $rowKey }}-{{ md5($rowTime) }}"
-                                        :value="$rowTime"
-                                        :display="$rowTime"
-                                        placeholder="00.00 / 00.00"
-                                        action="editSheetCell"
-                                        :arguments="[$cellRowKey, 'time']"
-                                        :label="__('Time')"
-                                        input-class="font-semibold"
-                                        free-text
-                                        data-test="time-cell-{{ $trip['id'] ?? $vehicle['id'] }}"
-                                    />
-                                </td>
-                                <td class="border border-zinc-800 px-2 py-2 dark:border-zinc-600 {{ $rowColor }}" title="{{ $trip['requester_department'] ?? '' }}">
-                                    <x-admin.sheet-combobox
-                                        wire:key="department-cell-{{ $rowKey }}-{{ md5($rowDepartment) }}"
-                                        :value="$rowDepartment"
-                                        :display="$rowDepartment"
-                                        :placeholder="__('Department/Section')"
-                                        action="editSheetCell"
-                                        :arguments="[$cellRowKey, 'department']"
-                                        :label="__('Department/Section')"
-                                        free-text
-                                        data-test="department-cell-{{ $trip['id'] ?? $vehicle['id'] }}"
-                                    />
-                                </td>
-                                <td class="border border-zinc-800 px-2 py-2 dark:border-zinc-600 {{ $rowColor }}">
-                                    <x-admin.sheet-combobox
-                                        wire:key="booker-cell-{{ $rowKey }}-{{ md5($rowBooker) }}"
-                                        :value="$rowBooker"
-                                        :display="$rowBooker"
-                                        :placeholder="'K.'.__('name')"
-                                        action="editSheetCell"
-                                        :arguments="[$cellRowKey, 'booker']"
-                                        :label="__('Booker')"
-                                        input-class="font-semibold text-zinc-900 dark:text-white"
-                                        free-text
-                                        data-test="booker-cell-{{ $trip['id'] ?? $vehicle['id'] }}"
-                                    />
-                                    @if ($trip)
-                                        <div class="font-mono text-[11px] text-zinc-400">{{ $trip['id'] }}</div>
-                                    @endif
-                                </td>
-
-                                {{-- Tools --}}
-                                <td class="border border-zinc-800 bg-slate-50 px-2 py-2 print:hidden dark:border-zinc-600 dark:bg-zinc-800/60">
-                                    <div class="flex flex-wrap items-center justify-center gap-1">
-                                        {{-- Free / busy for more jobs today (busy: not offered for new jobs) --}}
-                                        <button
-                                            type="button"
-                                            wire:click="toggleVehicleBusy('{{ $vehicle['id'] }}')"
-                                            @class([
-                                                'rounded-full border px-2 py-0.5 text-[11px] font-semibold',
-                                                'border-red-200 bg-red-50 text-red-700' => $vehicleState === 'busy' || $vehicleState === 'unavailable',
-                                                'border-green-200 bg-green-50 text-green-700' => $vehicleState === 'free' || $vehicleState === 'finished',
-                                            ])
-                                            title="{{ $isMarkedBusy ? __('Mark this vehicle free for this day') : __('Mark this vehicle busy for this day') }}"
-                                            data-test="busy-toggle-{{ $rowKey }}"
-                                        >{{ in_array($vehicleState, ['busy', 'unavailable'], true) ? '🔴 '.$vehicleStateNames[$vehicleState] : '🟢 '.$vehicleStateNames[$vehicleState] }}</button>
-                                        @if ($trip)
-                                            @php
-                                                $chip = $tripChip($trip);
-                                            @endphp
-                                            <span class="rounded-full border px-2.5 py-0.5 text-[11px] font-semibold {{ $chip['class'] }}" data-test="trip-chip-{{ $trip['id'] }}">{{ $chip['label'] }}</span>
-                                            @if (in_array($trip['id'], $closedMissionRows, true))
-                                                <flux:button size="xs" wire:click="toggleMissions('{{ $trip['id'] }}')" class="text-violet-700! dark:text-violet-300!">➕ {{ __('Details') }}</flux:button>
-                                            @endif
-                                        @endif
-                                        <div class="flex w-full justify-center">
-                                            {{-- More jobs (or some stops of a request) can be added to any vehicle --}}
-                                            <flux:button size="xs" class="border-blue-200! bg-blue-50! text-blue-700! dark:border-blue-500/40! dark:bg-blue-500/10! dark:text-blue-300!" wire:click="pickRequestFor('{{ $vehicle['label'] }}')" data-test="booker-request-{{ $rowKey }}">
-                                                <span aria-hidden="true">📥</span> {{ __('Booker jobs') }}
-                                            </flux:button>
-                                        </div>
-                                        {{-- + Comment starts the usual swap note (edited in its row); Edit comment opens the comment form --}}
-                                        @if ($note['comment'])
-                                            <flux:button size="xs" class="border-orange-200! bg-orange-50! text-orange-700! dark:border-orange-500/40! dark:bg-orange-500/10! dark:text-orange-300!" wire:click="startComment('{{ $vehicle['id'] }}')" data-test="comment-{{ $rowKey }}">
-                                                <span aria-hidden="true">💬</span> {{ __('Edit comment') }}
-                                            </flux:button>
-                                        @else
-                                            <flux:button size="xs" class="border-orange-200! bg-orange-50! text-orange-700! dark:border-orange-500/40! dark:bg-orange-500/10! dark:text-orange-300!" wire:click="addDefaultComment('{{ $vehicle['id'] }}')" data-test="comment-{{ $rowKey }}">
-                                                <span aria-hidden="true">💬</span> + {{ __('Comment') }}
-                                            </flux:button>
-                                        @endif
-                                        <flux:button size="xs" :class="($note['time_pink'] ?? false) ? 'border-pink-300! bg-pink-200!' : 'border-pink-200! bg-pink-50!'" wire:click="toggleTimeHighlight('{{ $vehicle['id'] }}')" :title="__('Highlight the time in pink')" data-test="time-pink-{{ $rowKey }}"><span aria-hidden="true">🌸</span></flux:button>
-                                        {{-- Colours: the plate cell (yellow → green → white) and the whole row --}}
-                                        <flux:dropdown position="bottom" align="end">
-                                            <flux:button size="xs" class="border-yellow-300! bg-[#ffff99]!" :aria-label="__('Colours')" data-test="colours-{{ $rowKey }}"><span aria-hidden="true">🎨</span></flux:button>
-                                            <flux:menu>
-                                                <flux:menu.item wire:click="cyclePlateColor('{{ $vehicle['id'] }}')" data-test="plate-color-{{ $rowKey }}">{{ __('Plate colour: yellow → green → white') }}</flux:menu.item>
-                                                <flux:menu.separator />
-                                                @foreach ($rowColorNames as $colorKey => $colorName)
-                                                    <flux:menu.item wire:click="setRowColor('{{ $vehicle['id'] }}', '{{ $colorKey }}')">
-                                                        <span class="me-2 inline-block size-3 rounded-full border border-zinc-300 {{ $rowColors[$colorKey] }}"></span>{{ __('Row colour') }}: {{ $colorName }}
-                                                    </flux:menu.item>
-                                                @endforeach
-                                                <flux:menu.item icon="x-mark" wire:click="setRowColor('{{ $vehicle['id'] }}')">{{ __('No colour') }}</flux:menu.item>
-                                            </flux:menu>
-                                        </flux:dropdown>
-                                        {{-- 🗑️ on every row: take the job off the vehicle, or remove an empty vehicle row --}}
-                                        @if ($isEditableTrip)
-                                            <flux:button
-                                                size="xs"
-                                                wire:click="unassignTrip('{{ $trip['id'] }}')"
-                                                wire:confirm="{{ __('Take :id off this vehicle? It goes back to the requests waiting for a vehicle.', ['id' => $trip['id']]) }}"
-                                                :aria-label="__('Take :id off this vehicle', ['id' => $trip['id']])"
-                                                data-test="unassign-{{ $trip['id'] }}"
-                                            ><span aria-hidden="true">🗑️</span></flux:button>
-                                        @elseif ($trip)
-                                            <flux:button
-                                                size="xs"
-                                                disabled
-                                                :title="$trip['status'] === BookingStatus::Completed ? __('This job is finished, so it cannot be removed.') : __('The driver has accepted this job, so it cannot be removed.')"
-                                                :aria-label="__('Take :id off this vehicle', ['id' => $trip['id']])"
-                                                data-test="unassign-locked-{{ $trip['id'] }}"
-                                            ><span aria-hidden="true">🗑️</span></flux:button>
-                                        @else
-                                            <flux:button
-                                                size="xs"
-                                                wire:click="hideVehicleRow('{{ $vehicle['id'] }}')"
-                                                :aria-label="__('Remove this row')"
-                                                :title="__('Remove this vehicle\'s row from this day (it can be shown again)')"
-                                                data-test="hide-row-{{ $vehicle['id'] }}"
-                                            ><span aria-hidden="true">🗑️</span></flux:button>
-                                        @endif
-                                    </div>
-                                </td>
-                            </tr>
-
-                            {{-- Job lines (shown unless hidden): remove with ✕, add a new line with Enter --}}
-                            @if ($trip && ! in_array($trip['id'], $closedMissionRows, true))
+                            {{-- A row the dispatcher added, still without a job: choose a vehicle, then pull booker jobs onto it --}}
+                            @if ($row['extra'] !== null && $row['trip'] === null)
                                 @php
-                                    $lines = $missionLines($trip);
+                                    $extraRow = ['id' => $row['extra'], 'vehicle' => $row['vehicle']];
                                 @endphp
-                                <tr wire:key="sheet-missions-{{ $rowKey }}">
-                                    <td colspan="7" class="border border-zinc-800 bg-white px-3 py-3 dark:border-zinc-600 dark:bg-zinc-900">
-                                        <div class="rounded-xl border border-zinc-200 bg-slate-50 p-2 dark:border-zinc-700 dark:bg-zinc-800/60">
-                                            <ol class="space-y-1.5" data-test="job-lines-{{ $trip['id'] }}">
-                                                @foreach ($lines as $index => $line)
-                                                    <li wire:key="sheet-mission-{{ $rowKey }}-{{ $index }}" class="flex items-center justify-between gap-3 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-start text-sm dark:border-zinc-700 dark:bg-zinc-900">
-                                                        <span class="flex min-w-0 flex-1 items-baseline">
-                                                            <span class="me-2 shrink-0 font-semibold text-blue-800 dark:text-blue-400">{{ $index + 1 }}.</span>
-                                                            @if ($isEditableTrip)
-                                                                {{-- Typed straight in: Enter adds the next job, Backspace on an empty line removes it, leaving the line saves it --}}
-                                                                <span
-                                                                    wire:key="job-text-{{ $trip['id'] }}-{{ $index }}-{{ md5(json_encode($line)) }}"
-                                                                    wire:ignore
-                                                                    contenteditable="true"
-                                                                    role="textbox"
-                                                                    aria-label="{{ __('Job :number', ['number' => $index + 1]) }}"
-                                                                    data-placeholder="{{ __('Type the job, e.g. place (details 10:00 น. / 2 คน)') }}"
-                                                                    data-job-line="{{ $trip['id'] }}:{{ $index }}"
-                                                                    class="min-w-0 flex-1 rounded px-1 outline-none empty:before:text-zinc-400 empty:before:content-[attr(data-placeholder)] focus:bg-blue-50/60 dark:focus:bg-blue-500/10"
-                                                                    @if ($focusStop === $trip['id'].':'.$index) x-init="$nextTick(() => $el.focus())" @endif
-                                                                    x-on:keydown.enter.prevent="$wire.updateTripStopText('{{ $trip['id'] }}', {{ $index }}, $el.innerText).then(() => $wire.insertTripStopAfter('{{ $trip['id'] }}', {{ $index }}))"
-                                                                    x-on:keydown.backspace="if ($el.innerText.trim() === '' && {{ count($lines) > 1 ? 'true' : 'false' }}) { $event.preventDefault(); $wire.removeTripStop('{{ $trip['id'] }}', {{ $index }}).then(() => { const previous = document.querySelector('[data-job-line=&quot;{{ $trip['id'] }}:{{ max(0, $index - 1) }}&quot;]'); if (previous) { previous.focus(); document.getSelection().selectAllChildren(previous); document.getSelection().collapseToEnd(); } }) }"
-                                                                    x-on:blur="$wire.updateTripStopText('{{ $trip['id'] }}', {{ $index }}, $el.innerText)"
-                                                                    data-test="job-text-{{ $trip['id'] }}-{{ $index }}"
-                                                                >{!! $jobLineHtml($line) !!}</span>
-                                                            @else
-                                                                <span>{!! $jobLineHtml($line) !!}</span>
-                                                            @endif
-                                                        </span>
-                                                        @if ($isEditableTrip)
-                                                            <button
-                                                                type="button"
-                                                                wire:click="removeTripStop('{{ $trip['id'] }}', {{ $index }})"
-                                                                @if (count($lines) === 1)
-                                                                    wire:confirm="{{ __('Remove the last job of :id? The trip goes back to the requests waiting for a vehicle, so it can be added again with "Booker jobs".', ['id' => $trip['id']]) }}"
-                                                                @endif
-                                                                class="flex size-6 shrink-0 items-center justify-center rounded-full border border-red-200 bg-red-50 text-xs text-red-600 hover:bg-red-100 print:hidden"
-                                                                aria-label="{{ __('Remove job :number', ['number' => $index + 1]) }}"
-                                                                data-test="remove-stop-{{ $trip['id'] }}-{{ $index }}"
-                                                            >✕</button>
-                                                        @endif
-                                                    </li>
-                                                @endforeach
-                                            </ol>
-
-                                            @if ($isEditableTrip)
-                                                @if ($addingStopTo === $trip['id'])
-                                                    <form wire:submit="saveNewStop" class="mt-2 grid gap-2 rounded-lg border border-dashed border-blue-300 bg-white p-2 text-start sm:grid-cols-[2fr_2fr_7rem_6rem_auto] dark:bg-zinc-900 print:hidden" data-test="new-stop-form">
-                                                        <flux:input size="sm" wire:model="newStop.place" :placeholder="__('Place')" autofocus />
-                                                        <flux:input size="sm" wire:model="newStop.detail" :placeholder="__('Mission details')" />
-                                                        <flux:input size="sm" type="time" wire:model="newStop.time" />
-                                                        <flux:input size="sm" type="number" min="1" wire:model="newStop.passengers" :placeholder="__('People')" />
-                                                        <div class="flex gap-1">
-                                                            <flux:button size="sm" type="submit" variant="primary">{{ __('Add') }}</flux:button>
-                                                            <flux:button size="sm" type="button" variant="ghost" wire:click="cancelAddingStop">{{ __('Close') }}</flux:button>
-                                                        </div>
-                                                        @if ($errors->hasAny(['newStop.place', 'newStop.detail', 'newStop.time', 'newStop.passengers']))
-                                                            <p class="text-xs text-red-600 sm:col-span-5">{{ $errors->first('newStop.*') }}</p>
-                                                        @endif
-                                                    </form>
-                                                @endif
-                                                <div class="mt-2 flex flex-wrap items-center justify-between gap-2 print:hidden">
-                                                    <button type="button" wire:click="insertTripStopAfter('{{ $trip['id'] }}', {{ count($lines) - 1 }})" class="rounded-lg border border-dashed border-blue-300 bg-blue-50/60 px-3 py-1 text-xs font-semibold text-blue-700 hover:bg-blue-100 dark:border-blue-500/40 dark:bg-blue-500/10 dark:text-blue-300" data-test="add-stop-{{ $trip['id'] }}">
-                                                        + {{ __('Add a new job (or press Enter in the job line)') }}
-                                                    </button>
-                                                    <p class="text-xs text-zinc-500">💡 {{ __('Press Enter for the next job • press ✕ at the end of a line to remove it') }}</p>
-                                                </div>
-                                            @endif
-                                        </div>
-                                    </td>
-                                    <td class="border border-zinc-800 bg-slate-50 px-2 py-2 text-center text-xs text-zinc-500 print:hidden dark:border-zinc-600 dark:bg-zinc-800/60">
-                                        @if ($isEditableTrip)
-                                            <button type="button" wire:click="clearItinerary('{{ $trip['id'] }}')" wire:confirm="{{ __('Hide the jobs of :id and send them back to the requests waiting for a vehicle?', ['id' => $trip['id']]) }}" class="hover:text-zinc-800" data-test="clear-itinerary-{{ $trip['id'] }}">✕ {{ __('Hide') }}</button>
-                                        @else
-                                            <button type="button" wire:click="toggleMissions('{{ $trip['id'] }}')" class="hover:text-zinc-800">✕ {{ __('Hide') }}</button>
-                                        @endif
-                                    </td>
-                                </tr>
-                            @endif
-
-                            {{-- Comment --}}
-                            @if ($note['comment'] && $isLastRowOfVehicle)
-                                <tr wire:key="sheet-comment-{{ $vehicle['id'] }}">
-                                    <td colspan="7" class="border border-zinc-800 bg-[#ffe6cc] px-4 py-2 text-start font-bold text-[#dc2626] dark:border-zinc-600 dark:bg-orange-500/15 dark:text-red-400" data-test="comment-row-{{ $vehicle['id'] }}">
-                                        <div class="flex items-center justify-between gap-3">
-                                            {{-- Edited right here: saved when the box loses focus or Enter is pressed --}}
-                                            <input
-                                                type="text"
-                                                value="{{ $note['comment'] }}"
-                                                maxlength="255"
-                                                wire:change="saveCommentInline('{{ $vehicle['id'] }}', $event.target.value)"
-                                                x-on:keydown.enter.prevent="$el.blur()"
-                                                class="w-full rounded border border-transparent bg-transparent px-1 py-1 font-bold text-[#dc2626] hover:border-red-200 focus:border-red-400 focus:bg-white/60 focus:outline-none print:hidden dark:text-red-400"
-                                                aria-label="{{ __('Comment for this vehicle') }}"
-                                                data-test="comment-input-{{ $vehicle['id'] }}"
-                                            />
-                                            <span class="hidden print:inline">{{ $note['comment'] }}</span>
-                                            <button type="button" wire:click="clearComment('{{ $vehicle['id'] }}')" class="text-red-500 hover:text-red-700 print:hidden" aria-label="{{ __('Remove comment') }}">✕</button>
-                                        </div>
-                                    </td>
-                                    <td class="border border-zinc-800 bg-orange-50 px-2 py-2 text-center text-xs text-orange-700 print:hidden dark:border-zinc-600 dark:bg-orange-500/10">{{ __('Comment') }}</td>
-                                </tr>
-                            @endif
-                        @endforeach
-
-                        {{-- Blank rows added with "Add vehicle / new row": choose a vehicle, then pull booker jobs onto it --}}
-                        @foreach ($this->extraRows as $extraRow)
                             @php
                                 $extraKey = 'extra:'.$extraRow['id'];
                                 $extraTexts = $this->sheetCellTexts[$extraKey] ?? [];
@@ -2642,7 +2482,7 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
                                 $extraPlate = $extraTexts['plate'] ?? ($extraRow['vehicle'] ? $extraRow['vehicle']['plate'].' ('.$extraRow['vehicle']['type']->label().')' : '');
                             @endphp
                             <tr wire:key="sheet-extra-{{ $extraRow['id'] }}" class="text-center" data-test="extra-row-{{ $extraRow['id'] }}">
-                                <td class="border border-zinc-800 px-2 py-4 font-bold dark:border-zinc-600">{{ count($this->sheetRows) + $loop->iteration }}</td>
+                                <td class="border border-zinc-800 px-2 py-4 font-bold dark:border-zinc-600">{{ $loop->iteration }}</td>
                                 <td class="border border-zinc-800 px-2 py-2 font-bold dark:border-zinc-600 {{ $extraRow['vehicle'] ? ($plateColors[$extraRow['vehicle']['type']->value] ?? '') : '' }}">
                                     <x-admin.sheet-combobox
                                         wire:key="extra-row-picker-{{ $extraRow['id'] }}-{{ md5((string) ($extraRow['vehicle']['label'] ?? '').$extraPlate) }}"
@@ -2721,7 +2561,384 @@ new #[Title('Vehicle schedule spreadsheet')] class extends ScheduleDispatchList 
                                     </div>
                                 </td>
                             </tr>
+                                @continue
+                            @endif
+                            @php
+                                $vehicle = $row['vehicle'];
+                                $trip = $row['trip'];
+                                $note = $this->sheetNotes[$vehicle['id']] ?? ScheduleSheetStore::EMPTY_ROW;
+                                $rowColor = $note['color'] ? $rowColors[$note['color']] : '';
+                                $isLastRowOfVehicle = $row['extra'] === null;
+                                $bookerJobsAction = $row['extra'] !== null ? "pickRequestForExtraRow('{$row['extra']}')" : "pickRequestFor('{$vehicle['label']}')";
+                                $rowKey = ($row['extra'] ?? $vehicle['id']).'-'.($trip['id'] ?? 'empty');
+                                $isApprovedTrip = $trip !== null && $trip['status'] === BookingStatus::Approved;
+                                $isEditableTrip = $trip !== null && $this->isTripEditable($trip);
+                                $plateWithType = fn (array $fleetVehicle): string => $fleetVehicle['plate'].' ('.$fleetVehicle['type']->label().')';
+                                $plateBackground = match ($note['plate_color'] ?? null) {
+                                    'yellow' => 'bg-[#ffff99] dark:bg-yellow-500/30',
+                                    'green' => 'bg-[#bbf7d0] dark:bg-green-500/30',
+                                    'white' => 'bg-white dark:bg-zinc-900',
+                                    default => $plateColors[$vehicle['type']->value] ?? '',
+                                };
+                                $vehicleState = $this->vehicleDayStates[$vehicle['label']] ?? 'free';
+                                $isMarkedBusy = ($note['vehicle_status'] ?? null) === 'busy';
+                                $plateOptions = array_values(array_map(
+                                    fn (array $fleetVehicle): array => $plateOption($fleetVehicle, $vehicle['label']),
+                                    array_filter($fleetForSelect, fn (array $fleetVehicle): bool => $fleetVehicle['label'] === $vehicle['label'] || in_array($fleetVehicle['label'], $assignableVehicleLabels, true)),
+                                ));
+                                $cellRowKey = $trip ? 'trip:'.$trip['id'] : 'vehicle:'.$vehicle['id'];
+                                $cellTexts = $this->sheetCellTexts[$cellRowKey] ?? [];
+                                $rowDriver = (string) ($trip['driver'] ?? ($cellTexts['driver'] ?? ''));
+                                $driverChoices = array_values(array_unique(array_filter([$rowDriver, ...$assignableDriverNames], fn (string $name): bool => $name !== '' && isset($this->driverCodes[$name]))));
+                                $driverCodeDisplay = $cellTexts['code'] ?? ($trip ? ($this->driverCodes[$rowDriver] ?? '#N/A') : '');
+                                $trips = $row['trips'];
+                                $rowCells = $trips === []
+                                    ? [['key' => $cellRowKey, 'test' => $vehicle['id'], 'trip_id' => null, 'time' => $cellTexts['time'] ?? '', 'department' => $cellTexts['department'] ?? '', 'department_name' => null, 'booker' => $cellTexts['booker'] ?? '']]
+                                    : array_map(fn (array $rowTrip): array => [
+                                        'key' => 'trip:'.$rowTrip['id'],
+                                        'test' => $rowTrip['id'],
+                                        'trip_id' => $rowTrip['id'],
+                                        'time' => $clock($rowTrip['departure_time']).($rowTrip['return_time'] ? ' / '.$clock($rowTrip['return_time']) : ''),
+                                        'department' => (string) ($this->departmentCode($rowTrip['requester_department']) ?? ''),
+                                        'department_name' => $rowTrip['requester_department'],
+                                        'booker' => 'K.'.$rowTrip['requester_name'],
+                                    ], $trips);
+                                $isRowUnassignable = $trips !== [] && array_filter($trips, fn (array $rowTrip): bool => $this->isTripEditable($rowTrip)) !== [];
+                            @endphp
+                            @php
+                                $isHighlighted = $trip !== null && in_array($highlightTrip, array_column($row['trips'], 'id'), true);
+                            @endphp
+                            <tr
+                                wire:key="sheet-row-{{ $rowKey }}"
+                                @class(['text-center', 'outline-4 -outline-offset-2 outline-amber-400' => $isHighlighted])
+                                @if ($isHighlighted)
+                                    x-data="{ flashing: true }"
+                                    x-init="$el.scrollIntoView({ behavior: 'smooth', block: 'center' }); setTimeout(() => flashing = false, 3500)"
+                                    x-bind:class="flashing && 'flash-row-highlight animate-pulse bg-amber-100'"
+                                    data-highlighted="{{ $highlightTrip }}"
+                                @endif
+                                data-test="sheet-row"
+                            >
+                                <td class="border border-zinc-800 px-2 py-4 font-bold dark:border-zinc-600 {{ $rowColor }}">{{ $loop->iteration }}</td>
+
+                                {{-- Plate (type): type freely or pick a vehicle --}}
+                                <td class="border border-zinc-800 px-2 py-2 font-bold text-zinc-900 dark:border-zinc-600 dark:text-white {{ $plateBackground }}" title="{{ $vehicle['model'] }}" data-test="plate-{{ $rowKey }}">
+                                    <x-admin.sheet-combobox
+                                        wire:key="plate-picker-{{ $rowKey }}-{{ md5($vehicle['label'].($cellTexts['plate'] ?? '')) }}"
+                                        :options="$plateOptions"
+                                        :value="$vehicle['label']"
+                                        :display="$cellTexts['plate'] ?? $plateWithType($vehicle)"
+                                        :placeholder="__('Type or choose a plate')"
+                                        action="editSheetCell"
+                                        :arguments="[$cellRowKey, 'plate']"
+                                        :label="$trip ? __('Vehicle for :id', ['id' => $trip['id']]) : __('Licence plate')"
+                                        input-class="font-bold"
+                                        free-text
+                                        data-test="plate-picker-{{ $trip['id'] ?? $vehicle['id'] }}"
+                                    />
+                                    @if ($isMarkedBusy)
+                                        <span class="mt-0.5 block text-[11px] font-semibold text-red-600 print:hidden" data-test="marked-busy-{{ $vehicle['id'] }}">🔴 {{ __('Busy') }}</span>
+                                    @endif
+                                </td>
+
+                                {{-- Driver code: picking a code picks that driver --}}
+                                <td class="border border-zinc-800 px-2 py-2 font-semibold dark:border-zinc-600 {{ $rowColor }}">
+                                    <x-admin.sheet-combobox
+                                        wire:key="code-picker-{{ $rowKey }}-{{ md5($driverCodeDisplay.$rowDriver) }}"
+                                        :options="array_map(fn (string $driverName): array => ['value' => $driverName, 'label' => $this->driverCodes[$driverName] ?? '#N/A', 'hint' => $driverName], $driverChoices)"
+                                        :value="$rowDriver"
+                                        :display="$driverCodeDisplay"
+                                        placeholder="#N/A"
+                                        action="editSheetCell"
+                                        :arguments="[$cellRowKey, 'code']"
+                                        :label="$trip ? __('Driver code for :id', ['id' => $trip['id']]) : __('Code')"
+                                        input-class="font-semibold"
+                                        free-text
+                                        data-test="driver-code-{{ $trip['id'] ?? $vehicle['id'] }}"
+                                    />
+                                </td>
+
+                                {{-- Driver: type any name (e.g. from outside) or pick one on file --}}
+                                <td class="border border-zinc-800 px-2 py-2 font-semibold dark:border-zinc-600 {{ $rowColor }}">
+                                    <x-admin.sheet-combobox
+                                        wire:key="driver-picker-{{ $rowKey }}-{{ md5($rowDriver) }}"
+                                        :options="array_map(fn (string $driverName): array => ['value' => $driverName, 'label' => $driverName, 'hint' => __('Code :code', ['code' => $this->driverCodes[$driverName] ?? '#N/A'])], $driverChoices)"
+                                        :value="$rowDriver"
+                                        :display="$rowDriver"
+                                        :placeholder="__('Choose driver')"
+                                        action="editSheetCell"
+                                        :arguments="[$cellRowKey, 'driver']"
+                                        :label="$trip ? __('Driver for :id', ['id' => $trip['id']]) : __('Vehicle driver')"
+                                        input-class="font-semibold"
+                                        free-text
+                                        data-test="driver-picker-{{ $trip['id'] ?? $vehicle['id'] }}"
+                                    />
+                                </td>
+
+                                {{-- Time, department and booker: typed straight into the cell, one line per job on the vehicle --}}
+                                <td @class(['border border-zinc-800 px-2 py-2 font-semibold dark:border-zinc-600', 'time-bg-pink bg-pink-200 dark:bg-pink-500/30' => $note['time_pink'] ?? false, $rowColor => ! ($note['time_pink'] ?? false)]) data-test="time-{{ $rowKey }}">
+                                    @foreach ($rowCells as $rowCell)
+                                        <x-admin.sheet-combobox
+                                            wire:key="time-cell-{{ $rowCell['key'] }}-{{ md5($rowCell['time']) }}"
+                                            :value="$rowCell['time']"
+                                            :display="$rowCell['time']"
+                                            placeholder="00.00 / 00.00"
+                                            action="editSheetCell"
+                                            :arguments="[$rowCell['key'], 'time']"
+                                            :label="__('Time')"
+                                            input-class="font-semibold"
+                                            free-text
+                                            data-test="time-cell-{{ $rowCell['test'] }}"
+                                        />
+                                    @endforeach
+                                </td>
+                                <td class="border border-zinc-800 px-2 py-2 dark:border-zinc-600 {{ $rowColor }}">
+                                    @foreach ($rowCells as $rowCell)
+                                        <x-admin.sheet-combobox
+                                            wire:key="department-cell-{{ $rowCell['key'] }}-{{ md5($rowCell['department']) }}"
+                                            :value="$rowCell['department']"
+                                            :display="$rowCell['department']"
+                                            :placeholder="__('Department/Section')"
+                                            action="editSheetCell"
+                                            :arguments="[$rowCell['key'], 'department']"
+                                            :label="__('Department/Section')"
+                                            :title="$rowCell['department_name']"
+                                            free-text
+                                            data-test="department-cell-{{ $rowCell['test'] }}"
+                                        />
+                                    @endforeach
+                                </td>
+                                <td class="border border-zinc-800 px-2 py-2 dark:border-zinc-600 {{ $rowColor }}">
+                                    @foreach ($rowCells as $rowCell)
+                                        <x-admin.sheet-combobox
+                                            wire:key="booker-cell-{{ $rowCell['key'] }}-{{ md5($rowCell['booker']) }}"
+                                            :value="$rowCell['booker']"
+                                            :display="$rowCell['booker']"
+                                            :placeholder="'K.'.__('name')"
+                                            action="editSheetCell"
+                                            :arguments="[$rowCell['key'], 'booker']"
+                                            :label="__('Booker')"
+                                            input-class="font-semibold text-zinc-900 dark:text-white"
+                                            free-text
+                                            data-test="booker-cell-{{ $rowCell['test'] }}"
+                                        />
+                                        @if ($rowCell['trip_id'])
+                                            <div class="font-mono text-[11px] text-zinc-400">{{ $rowCell['trip_id'] }}</div>
+                                        @endif
+                                    @endforeach
+                                </td>
+
+                                {{-- Tools --}}
+                                <td class="border border-zinc-800 bg-slate-50 px-2 py-2 print:hidden dark:border-zinc-600 dark:bg-zinc-800/60">
+                                    <div class="flex flex-wrap items-center justify-center gap-1">
+                                        {{-- Free / busy for more jobs today (busy: not offered for new jobs) --}}
+                                        <button
+                                            type="button"
+                                            wire:click="toggleVehicleBusy('{{ $vehicle['id'] }}')"
+                                            @class([
+                                                'rounded-full border px-2 py-0.5 text-[11px] font-semibold',
+                                                'border-red-200 bg-red-50 text-red-700' => $vehicleState === 'busy' || $vehicleState === 'unavailable',
+                                                'border-green-200 bg-green-50 text-green-700' => $vehicleState === 'free' || $vehicleState === 'finished',
+                                            ])
+                                            title="{{ $isMarkedBusy ? __('Mark this vehicle free for this day') : __('Mark this vehicle busy for this day') }}"
+                                            data-test="busy-toggle-{{ $rowKey }}"
+                                        >{{ in_array($vehicleState, ['busy', 'unavailable'], true) ? '🔴 '.$vehicleStateNames[$vehicleState] : '🟢 '.$vehicleStateNames[$vehicleState] }}</button>
+                                        @if ($trip)
+                                            @php
+                                                $chip = $tripChip($trip);
+                                            @endphp
+                                            <span class="rounded-full border px-2.5 py-0.5 text-[11px] font-semibold {{ $chip['class'] }}" data-test="trip-chip-{{ $trip['id'] }}">{{ $chip['label'] }}</span>
+                                            @if (in_array($trip['id'], $closedMissionRows, true))
+                                                <flux:button size="xs" wire:click="toggleMissions('{{ $trip['id'] }}')" class="text-violet-700! dark:text-violet-300!">➕ {{ __('Details') }}</flux:button>
+                                            @endif
+                                        @endif
+                                        <div class="flex w-full justify-center">
+                                            {{-- More jobs (or some stops of a request) can be added to any vehicle --}}
+                                            <flux:button size="xs" class="border-blue-200! bg-blue-50! text-blue-700! dark:border-blue-500/40! dark:bg-blue-500/10! dark:text-blue-300!" wire:click="{{ $bookerJobsAction }}" data-test="booker-request-{{ $rowKey }}">
+                                                <span aria-hidden="true">📥</span> {{ __('Booker jobs') }}
+                                            </flux:button>
+                                        </div>
+                                        {{-- + Comment starts the usual swap note (edited in its row); Edit comment opens the comment form --}}
+                                        @if ($note['comment'])
+                                            <flux:button size="xs" class="border-orange-200! bg-orange-50! text-orange-700! dark:border-orange-500/40! dark:bg-orange-500/10! dark:text-orange-300!" wire:click="startComment('{{ $vehicle['id'] }}')" data-test="comment-{{ $rowKey }}">
+                                                <span aria-hidden="true">💬</span> {{ __('Edit comment') }}
+                                            </flux:button>
+                                        @else
+                                            <flux:button size="xs" class="border-orange-200! bg-orange-50! text-orange-700! dark:border-orange-500/40! dark:bg-orange-500/10! dark:text-orange-300!" wire:click="addDefaultComment('{{ $vehicle['id'] }}')" data-test="comment-{{ $rowKey }}">
+                                                <span aria-hidden="true">💬</span> + {{ __('Comment') }}
+                                            </flux:button>
+                                        @endif
+                                        <flux:button size="xs" :class="($note['time_pink'] ?? false) ? 'border-pink-300! bg-pink-200!' : 'border-pink-200! bg-pink-50!'" wire:click="toggleTimeHighlight('{{ $vehicle['id'] }}')" :title="__('Highlight the time in pink')" data-test="time-pink-{{ $rowKey }}"><span aria-hidden="true">🌸</span></flux:button>
+                                        {{-- Colours: the plate cell (yellow → green → white) and the whole row --}}
+                                        <flux:dropdown position="bottom" align="end">
+                                            <flux:button size="xs" class="border-yellow-300! bg-[#ffff99]!" :aria-label="__('Colours')" data-test="colours-{{ $rowKey }}"><span aria-hidden="true">🎨</span></flux:button>
+                                            <flux:menu>
+                                                <flux:menu.item wire:click="cyclePlateColor('{{ $vehicle['id'] }}')" data-test="plate-color-{{ $rowKey }}">{{ __('Plate colour: yellow → green → white') }}</flux:menu.item>
+                                                <flux:menu.separator />
+                                                @foreach ($rowColorNames as $colorKey => $colorName)
+                                                    <flux:menu.item wire:click="setRowColor('{{ $vehicle['id'] }}', '{{ $colorKey }}')">
+                                                        <span class="me-2 inline-block size-3 rounded-full border border-zinc-300 {{ $rowColors[$colorKey] }}"></span>{{ __('Row colour') }}: {{ $colorName }}
+                                                    </flux:menu.item>
+                                                @endforeach
+                                                <flux:menu.item icon="x-mark" wire:click="setRowColor('{{ $vehicle['id'] }}')">{{ __('No colour') }}</flux:menu.item>
+                                            </flux:menu>
+                                        </flux:dropdown>
+                                        {{-- 🗑️ on every row: take the job off the vehicle, or remove an empty vehicle row --}}
+                                        @if ($isRowUnassignable)
+                                            <flux:button
+                                                size="xs"
+                                                wire:click="unassignRow('{{ $trip['id'] }}')"
+                                                wire:confirm="{{ __('Take :id off this vehicle? It goes back to the requests waiting for a vehicle.', ['id' => implode(', ', array_column(array_filter($trips, fn (array $rowTrip): bool => $this->isTripEditable($rowTrip)), 'id'))]) }}"
+                                                :aria-label="__('Take :id off this vehicle', ['id' => $trip['id']])"
+                                                data-test="unassign-{{ $trip['id'] }}"
+                                            ><span aria-hidden="true">🗑️</span></flux:button>
+                                        @elseif ($trip)
+                                            <flux:button
+                                                size="xs"
+                                                disabled
+                                                :title="$trip['status'] === BookingStatus::Completed ? __('This job is finished, so it cannot be removed.') : __('The driver has accepted this job, so it cannot be removed.')"
+                                                :aria-label="__('Take :id off this vehicle', ['id' => $trip['id']])"
+                                                data-test="unassign-locked-{{ $trip['id'] }}"
+                                            ><span aria-hidden="true">🗑️</span></flux:button>
+                                        @else
+                                            <flux:button
+                                                size="xs"
+                                                wire:click="hideVehicleRow('{{ $vehicle['id'] }}')"
+                                                :aria-label="__('Remove this row')"
+                                                :title="__('Remove this vehicle\'s row from this day (it can be shown again)')"
+                                                data-test="hide-row-{{ $vehicle['id'] }}"
+                                            ><span aria-hidden="true">🗑️</span></flux:button>
+                                        @endif
+                                    </div>
+                                </td>
+                            </tr>
+
+                            {{-- Job lines of every job on the vehicle, numbered on (1, 2, 3 …): remove with ✕, add a new line with Enter --}}
+                            @if ($trip && ! in_array($trip['id'], $closedMissionRows, true))
+                                @php
+                                    $lineNumber = 0;
+                                    $lastEditableTrip = collect($trips)->last(fn (array $rowTrip): bool => $this->isTripEditable($rowTrip));
+                                    $isRowEditable = array_filter($trips, fn (array $rowTrip): bool => ! $this->isTripEditable($rowTrip)) === [];
+                                @endphp
+                                <tr wire:key="sheet-missions-{{ $rowKey }}">
+                                    <td colspan="7" class="border border-zinc-800 bg-white px-3 py-3 dark:border-zinc-600 dark:bg-zinc-900">
+                                        <div class="rounded-xl border border-zinc-200 bg-slate-50 p-2 dark:border-zinc-700 dark:bg-zinc-800/60">
+                                            <ol class="space-y-1.5" data-test="job-lines-{{ $trip['id'] }}">
+                                                @foreach ($trips as $lineTrip)
+                                                    @php
+                                                        $lines = $missionLines($lineTrip);
+                                                        $isEditableLineTrip = $this->isTripEditable($lineTrip);
+                                                    @endphp
+                                                    @foreach ($lines as $index => $line)
+                                                        @php
+                                                            $lineNumber++;
+                                                        @endphp
+                                                        <li wire:key="sheet-mission-{{ $lineTrip['id'] }}-{{ $index }}" class="flex items-center justify-between gap-3 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-start text-sm dark:border-zinc-700 dark:bg-zinc-900" data-test="job-line-{{ $lineNumber }}">
+                                                            <span class="flex min-w-0 flex-1 items-baseline">
+                                                                <span class="me-2 shrink-0 font-semibold text-blue-800 dark:text-blue-400">{{ $lineNumber }}.</span>
+                                                                @if ($isEditableLineTrip)
+                                                                    {{-- Typed straight in: Enter adds the next job, Backspace on an empty line removes it, leaving the line saves it --}}
+                                                                    <span
+                                                                        wire:key="job-text-{{ $lineTrip['id'] }}-{{ $index }}-{{ md5(json_encode($line)) }}"
+                                                                        wire:ignore
+                                                                        contenteditable="true"
+                                                                        role="textbox"
+                                                                        aria-label="{{ __('Job :number', ['number' => $lineNumber]) }}"
+                                                                        data-placeholder="{{ __('Type the job, e.g. place (details 10:00 น. / 2 คน)') }}"
+                                                                        data-job-line="{{ $lineTrip['id'] }}:{{ $index }}"
+                                                                        class="min-w-0 flex-1 rounded px-1 outline-none empty:before:text-zinc-400 empty:before:content-[attr(data-placeholder)] focus:bg-blue-50/60 dark:focus:bg-blue-500/10"
+                                                                        @if ($focusStop === $lineTrip['id'].':'.$index) x-init="$nextTick(() => $el.focus())" @endif
+                                                                        x-on:keydown.enter.prevent="$wire.updateTripStopText('{{ $lineTrip['id'] }}', {{ $index }}, $el.innerText).then(() => $wire.insertTripStopAfter('{{ $lineTrip['id'] }}', {{ $index }}))"
+                                                                        x-on:keydown.backspace="if ($el.innerText.trim() === '' && {{ count($lines) > 1 ? 'true' : 'false' }}) { $event.preventDefault(); $wire.removeTripStop('{{ $lineTrip['id'] }}', {{ $index }}).then(() => { const previous = document.querySelector('[data-job-line=&quot;{{ $lineTrip['id'] }}:{{ max(0, $index - 1) }}&quot;]'); if (previous) { previous.focus(); document.getSelection().selectAllChildren(previous); document.getSelection().collapseToEnd(); } }) }"
+                                                                        x-on:blur="$wire.updateTripStopText('{{ $lineTrip['id'] }}', {{ $index }}, $el.innerText)"
+                                                                        data-test="job-text-{{ $lineTrip['id'] }}-{{ $index }}"
+                                                                    >{!! $jobLineHtml($line) !!}</span>
+                                                                @else
+                                                                    <span>{!! $jobLineHtml($line) !!}</span>
+                                                                @endif
+                                                            </span>
+                                                            @if (count($trips) > 1)
+                                                                <span class="shrink-0 rounded-md bg-zinc-100 px-1.5 py-0.5 font-mono text-[11px] text-zinc-500 print:hidden dark:bg-zinc-800 dark:text-zinc-400" title="{{ __('Request') }}">{{ $lineTrip['id'] }} · K.{{ $lineTrip['requester_name'] }}</span>
+                                                            @endif
+                                                            @if ($isEditableLineTrip)
+                                                                <button
+                                                                    type="button"
+                                                                    wire:click="removeTripStop('{{ $lineTrip['id'] }}', {{ $index }})"
+                                                                    @if (count($lines) === 1)
+                                                                        wire:confirm="{{ __('Remove the last job of :id? The trip goes back to the requests waiting for a vehicle, so it can be added again with "Booker jobs".', ['id' => $lineTrip['id']]) }}"
+                                                                    @endif
+                                                                    class="flex size-6 shrink-0 items-center justify-center rounded-full border border-red-200 bg-red-50 text-xs text-red-600 hover:bg-red-100 print:hidden"
+                                                                    aria-label="{{ __('Remove job :number', ['number' => $lineNumber]) }}"
+                                                                    data-test="remove-stop-{{ $lineTrip['id'] }}-{{ $index }}"
+                                                                >✕</button>
+                                                            @endif
+                                                        </li>
+                                                    @endforeach
+                                                @endforeach
+                                            </ol>
+
+                                            @if ($addingStopTo !== null && in_array($addingStopTo, array_column($trips, 'id'), true))
+                                                <form wire:submit="saveNewStop" class="mt-2 grid gap-2 rounded-lg border border-dashed border-blue-300 bg-white p-2 text-start sm:grid-cols-[2fr_2fr_7rem_6rem_auto] dark:bg-zinc-900 print:hidden" data-test="new-stop-form">
+                                                    <flux:input size="sm" wire:model="newStop.place" :placeholder="__('Place')" autofocus />
+                                                    <flux:input size="sm" wire:model="newStop.detail" :placeholder="__('Mission details')" />
+                                                    <flux:input size="sm" type="time" wire:model="newStop.time" />
+                                                    <flux:input size="sm" type="number" min="1" wire:model="newStop.passengers" :placeholder="__('People')" />
+                                                    <div class="flex gap-1">
+                                                        <flux:button size="sm" type="submit" variant="primary">{{ __('Add') }}</flux:button>
+                                                        <flux:button size="sm" type="button" variant="ghost" wire:click="cancelAddingStop">{{ __('Close') }}</flux:button>
+                                                    </div>
+                                                    @if ($errors->hasAny(['newStop.place', 'newStop.detail', 'newStop.time', 'newStop.passengers']))
+                                                        <p class="text-xs text-red-600 sm:col-span-5">{{ $errors->first('newStop.*') }}</p>
+                                                    @endif
+                                                </form>
+                                            @endif
+
+                                            @if ($lastEditableTrip)
+                                                <div class="mt-2 flex flex-wrap items-center justify-between gap-2 print:hidden">
+                                                    <button type="button" wire:click="insertTripStopAfter('{{ $lastEditableTrip['id'] }}', {{ count($missionLines($lastEditableTrip)) - 1 }})" class="rounded-lg border border-dashed border-blue-300 bg-blue-50/60 px-3 py-1 text-xs font-semibold text-blue-700 hover:bg-blue-100 dark:border-blue-500/40 dark:bg-blue-500/10 dark:text-blue-300" data-test="add-stop-{{ $trip['id'] }}">
+                                                        + {{ __('Add a new job (or press Enter in the job line)') }}
+                                                    </button>
+                                                    <p class="text-xs text-zinc-500">💡 {{ __('Press Enter for the next job • press ✕ at the end of a line to remove it') }}</p>
+                                                </div>
+                                            @endif
+                                        </div>
+                                    </td>
+                                    <td class="border border-zinc-800 bg-slate-50 px-2 py-2 text-center text-xs text-zinc-500 print:hidden dark:border-zinc-600 dark:bg-zinc-800/60">
+                                        @if ($isRowEditable)
+                                            <button type="button" wire:click="clearItinerary('{{ $trip['id'] }}')" wire:confirm="{{ __('Hide the jobs of :id and send them back to the requests waiting for a vehicle?', ['id' => implode(', ', array_column($trips, 'id'))]) }}" class="hover:text-zinc-800" data-test="clear-itinerary-{{ $trip['id'] }}">✕ {{ __('Hide') }}</button>
+                                        @else
+                                            <button type="button" wire:click="toggleMissions('{{ $trip['id'] }}')" class="hover:text-zinc-800">✕ {{ __('Hide') }}</button>
+                                        @endif
+                                    </td>
+                                </tr>
+                            @endif
+
+                            {{-- Comment --}}
+                            @if ($note['comment'] && $isLastRowOfVehicle)
+                                <tr wire:key="sheet-comment-{{ $vehicle['id'] }}">
+                                    <td colspan="7" class="border border-zinc-800 bg-[#ffe6cc] px-4 py-2 text-start font-bold text-[#dc2626] dark:border-zinc-600 dark:bg-orange-500/15 dark:text-red-400" data-test="comment-row-{{ $vehicle['id'] }}">
+                                        <div class="flex items-center justify-between gap-3">
+                                            {{-- Edited right here: saved when the box loses focus or Enter is pressed --}}
+                                            <input
+                                                type="text"
+                                                value="{{ $note['comment'] }}"
+                                                maxlength="255"
+                                                wire:change="saveCommentInline('{{ $vehicle['id'] }}', $event.target.value)"
+                                                x-on:keydown.enter.prevent="$el.blur()"
+                                                class="w-full rounded border border-transparent bg-transparent px-1 py-1 font-bold text-[#dc2626] hover:border-red-200 focus:border-red-400 focus:bg-white/60 focus:outline-none print:hidden dark:text-red-400"
+                                                aria-label="{{ __('Comment for this vehicle') }}"
+                                                data-test="comment-input-{{ $vehicle['id'] }}"
+                                            />
+                                            <span class="hidden print:inline">{{ $note['comment'] }}</span>
+                                            <button type="button" wire:click="clearComment('{{ $vehicle['id'] }}')" class="text-red-500 hover:text-red-700 print:hidden" aria-label="{{ __('Remove comment') }}">✕</button>
+                                        </div>
+                                    </td>
+                                    <td class="border border-zinc-800 bg-orange-50 px-2 py-2 text-center text-xs text-orange-700 print:hidden dark:border-zinc-600 dark:bg-orange-500/10">{{ __('Comment') }}</td>
+                                </tr>
+                            @endif
                         @endforeach
+
+                        {{-- Blank rows added with "Add vehicle / new row": choose a vehicle, then pull booker jobs onto it --}}
                     </tbody>
                 </table>
             </div>

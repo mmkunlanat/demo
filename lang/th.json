@@ -800,6 +800,7 @@
     "The fleet team (admin) has saved the vehicle schedule and sends it to the department head / approver to check.": "ฝ่ายบริหารยานพาหนะ (แอดมิน) ได้บันทึกตารางจัดรถและส่งไปให้หัวหน้าฝ่าย/ผู้อนุมัติตรวจสอบความถูกต้อง",
     "The fleet that can be assigned to trips. Only available vehicles can be dispatched.": "รถทั้งหมดขององค์กร จัดให้การเดินทางได้เฉพาะรถที่พร้อมใช้งาน",
     "The form has room for up to :count rows.": "แบบฟอร์มรองรับสูงสุด :count รายการ",
+    "The jobs joined the row of :plate, which already has jobs on this day.": "ย้ายงานไปรวมในแถวของรถ :plate ซึ่งมีงานในวันนี้อยู่แล้ว",
     "The organisation needs at least one active administrator.": "องค์กรต้องมีผู้ดูแลระบบที่ใช้งานอยู่อย่างน้อยหนึ่งคน",
     "The return time must be after the departure time.": "เวลากลับต้องหลังเวลาออกเดินทาง",
     "The schedule for :date is approved and sent to the drivers": "ตารางจัดรถวันที่ :date อนุมัติแล้ว ส่งให้คนขับแล้ว",

@@ -52,10 +52,10 @@ class SessionScheduleSheetStore implements ScheduleSheetStore
      */
     public function extraRows(string $date): array
     {
-        /** @var list<array{id: string, vehicle: ?string}> $rows */
+        /** @var list<array{id: string, vehicle: ?string, trips?: list<string>}> $rows */
         $rows = array_values((array) $this->session->get($this->extraKeyFor($date), []));
 
-        return $rows;
+        return array_map(fn (array $row): array => ['id' => $row['id'], 'vehicle' => $row['vehicle'], 'trips' => $row['trips'] ?? []], $rows);
     }
 
     /**
@@ -65,7 +65,7 @@ class SessionScheduleSheetStore implements ScheduleSheetStore
     {
         $id = 'row-'.Str::lower(Str::random(8));
 
-        $this->session->put($this->extraKeyFor($date), [...$this->extraRows($date), ['id' => $id, 'vehicle' => null]]);
+        $this->session->put($this->extraKeyFor($date), [...$this->extraRows($date), ['id' => $id, 'vehicle' => null, 'trips' => []]]);
 
         return $id;
     }
@@ -77,6 +77,17 @@ class SessionScheduleSheetStore implements ScheduleSheetStore
     {
         $this->session->put($this->extraKeyFor($date), array_map(
             fn (array $row): array => $row['id'] === $rowId ? [...$row, 'vehicle' => filled($vehicleLabel) ? $vehicleLabel : null] : $row,
+            $this->extraRows($date),
+        ));
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    public function attachTripToExtraRow(string $date, string $rowId, string $tripId): void
+    {
+        $this->session->put($this->extraKeyFor($date), array_map(
+            fn (array $row): array => $row['id'] === $rowId && ! in_array($tripId, $row['trips'], true) ? [...$row, 'trips' => [...$row['trips'], $tripId]] : $row,
             $this->extraRows($date),
         ));
     }
@@ -122,6 +133,44 @@ class SessionScheduleSheetStore implements ScheduleSheetStore
         }
 
         $this->session->put($this->cellKeyFor($date), array_filter($cells));
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    public function rowOrder(string $date): array
+    {
+        /** @var list<string> $order */
+        $order = array_values((array) $this->session->get(self::SESSION_KEY.'_row_order.'.$date, []));
+
+        return $order;
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    public function setRowOrder(string $date, array $vehicleIds): void
+    {
+        $this->session->put(self::SESSION_KEY.'_row_order.'.$date, array_values(array_unique($vehicleIds)));
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    public function tripOrder(string $date): array
+    {
+        /** @var list<string> $order */
+        $order = array_values((array) $this->session->get(self::SESSION_KEY.'_trip_order.'.$date, []));
+
+        return $order;
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    public function rememberTripPlaced(string $date, string $tripId): void
+    {
+        $this->session->put(self::SESSION_KEY.'_trip_order.'.$date, [...array_values(array_diff($this->tripOrder($date), [$tripId])), $tripId]);
     }
 
     protected function cellKeyFor(string $date): string

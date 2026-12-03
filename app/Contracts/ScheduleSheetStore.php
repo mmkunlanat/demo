@@ -71,10 +71,10 @@ interface ScheduleSheetStore
     public function setHidden(string $date, string $vehicleId, bool $isHidden): void;
 
     /**
-     * Blank rows the dispatcher added at the end of the day's sheet, in order. Each can be given
-     * a vehicle (its label) before a booker job is pulled onto it.
+     * Rows the dispatcher added at the end of the day's sheet, in order. Each can be given a vehicle
+     * (its label); the booker jobs then pulled onto it (trip ids) stay in that row.
      *
-     * @return list<array{id: string, vehicle: ?string}>
+     * @return list<array{id: string, vehicle: ?string, trips: list<string>}>
      */
     public function extraRows(string $date): array;
 
@@ -89,9 +89,41 @@ interface ScheduleSheetStore
     public function setExtraRowVehicle(string $date, string $rowId, ?string $vehicleLabel): void;
 
     /**
+     * Keep a trip in an added row (it is shown there instead of in its vehicle's own row).
+     */
+    public function attachTripToExtraRow(string $date, string $rowId, string $tripId): void;
+
+    /**
      * Remove a blank row.
      */
     public function removeExtraRow(string $date, string $rowId): void;
+
+    /**
+     * The order of the vehicles' rows on the day's sheet (vehicle ids); empty until it is changed,
+     * when the sheet keeps the fleet order. Vehicles not listed follow in fleet order.
+     *
+     * @return list<string>
+     */
+    public function rowOrder(string $date): array;
+
+    /**
+     * Keep the order of the vehicles' rows for the day.
+     *
+     * @param  list<string>  $vehicleIds
+     */
+    public function setRowOrder(string $date, array $vehicleIds): void;
+
+    /**
+     * The trips put on a vehicle that day, in the order they were put on (trip ids), so job lines keep their place.
+     *
+     * @return list<string>
+     */
+    public function tripOrder(string $date): array;
+
+    /**
+     * Record that a trip was (again) put on a vehicle that day: it goes last.
+     */
+    public function rememberTripPlaced(string $date, string $tripId): void;
 
     /**
      * Cells of the sheet the dispatcher can type over with their own text.
