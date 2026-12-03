@@ -45,10 +45,9 @@ class BookingAssignmentChecker
             $problems['vehicle'] = __('Already assigned to :id at an overlapping time.', ['id' => $clashingId]);
         }
 
+        // A driver may take several jobs, even at overlapping times or while out on another job.
         if ($driver === null || ! $driver['status']->isAssignable()) {
             $problems['driver'] = __('This driver is not available for trips.');
-        } elseif ($clashingId = $this->clashingApprovedRequestId($bookingRequest, 'driver', $driverName, $departureTime, $returnTime)) {
-            $problems['driver'] = __('Already assigned to :id at an overlapping time.', ['id' => $clashingId]);
         }
 
         return $problems;

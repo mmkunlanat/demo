@@ -5,15 +5,14 @@ namespace App\Livewire;
 use App\Contracts\BookingRequestStore;
 use App\Contracts\DriverStore;
 use App\Contracts\VehicleStore;
-use App\Enums\BookingStatus;
 use App\Services\BookingAssignmentChecker;
 use Flux\Flux;
 use Illuminate\Validation\Rule;
 use Livewire\Attributes\Computed;
 
 /**
- * Base for pages that decide on booking requests: open details, reject,
- * and assign a vehicle and driver.
+ * Base for pages that work on booking requests: open details and assign a vehicle and driver.
+ * Rejecting is the department head's decision and lives on the approver page only.
  *
  * Used by the approver page and the admin dispatch page.
  *
@@ -34,8 +33,6 @@ abstract class BookingDispatchList extends BookingRequestList
     public string $driver = '';
 
     public string $approvalNote = '';
-
-    public string $rejectionReason = '';
 
     /**
      * Every booking request from every requester.
@@ -102,43 +99,6 @@ abstract class BookingDispatchList extends BookingRequestList
     public function closeBookingRequest(): void
     {
         $this->selectedId = null;
-    }
-
-    /**
-     * Open the rejection modal for a pending request.
-     */
-    public function startRejection(string $id): void
-    {
-        $bookingRequest = $this->selectBookingRequestOrFail($id);
-
-        abort_unless($bookingRequest['status'] === BookingStatus::Pending, 403);
-
-        $this->rejectionReason = '';
-        $this->resetErrorBag();
-
-        Flux::modal('confirm-rejection')->show();
-    }
-
-    /**
-     * Reject the selected pending request with a reason.
-     */
-    public function rejectBookingRequest(): void
-    {
-        $bookingRequest = $this->selectedBookingRequestOrFail();
-
-        abort_unless($bookingRequest['status'] === BookingStatus::Pending, 403);
-
-        $this->validate(
-            ['rejectionReason' => ['required', 'string', 'max:255']],
-            attributes: ['rejectionReason' => __('reason')],
-        );
-
-        app(BookingRequestStore::class)->reject($bookingRequest['id'], auth()->user(), trim($this->rejectionReason));
-
-        $this->refreshBookingRequests();
-
-        Flux::modal('confirm-rejection')->close();
-        Flux::toast(variant: 'warning', text: __('Request :id rejected.', ['id' => $bookingRequest['id']]));
     }
 
     /**

@@ -257,6 +257,7 @@ new #[Title('New vehicle request')] class extends Component {
         'id' => __('Draft'),
         'requester_name' => filled($form->requester_name) ? $form->requester_name : auth()->user()->name,
         'requester_department' => $form->requester_department ?: null,
+        'related_departments' => array_values(array_diff($form->related_departments, [$form->requester_department])),
         'requester_phone' => $form->requester_phone ?: null,
         'booking_date' => $form->booking_date ?: null,
         'preferred_driver' => $form->preferred_driver ?: null,
@@ -437,6 +438,13 @@ new #[Title('New vehicle request')] class extends Component {
                         * {{ __('Optional. If left empty, the admin assigns a driver to suit the mission.') }}
                     </p>
                 </div>
+
+                <x-booker.related-departments-field
+                    class="md:col-span-2"
+                    model="form"
+                    :departments="$departmentOptions"
+                    :requester-department="$form->requester_department"
+                />
             </div>
 
             {{-- Schedule --}}

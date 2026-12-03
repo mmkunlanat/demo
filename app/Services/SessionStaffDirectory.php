@@ -68,6 +68,14 @@ class SessionStaffDirectory extends SessionRecordCollection implements StaffDire
     /**
      * {@inheritDoc}
      */
+    public function departmentOf(User $user): ?string
+    {
+        return $user->email === null ? null : ($this->findByEmail($user->email)['department'] ?? null);
+    }
+
+    /**
+     * {@inheritDoc}
+     */
     public function create(array $attributes): array
     {
         $id = $this->nextIdentifier();

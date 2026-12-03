@@ -6,9 +6,11 @@ use App\Livewire\ScheduleDispatchList;
 use Flux\Flux;
 use Livewire\Attributes\Title;
 
+/**
+ * Every request in the organisation. The admin team arranges vehicles here; it never
+ * approves, rejects or cancels a request (only the booker cancels, while it is pending).
+ */
 new #[Title('All booking requests')] class extends ScheduleDispatchList {
-    public string $cancellationReason = '';
-
     /**
      * Ask for confirmation before marking an approved trip as completed.
      */
@@ -34,41 +36,6 @@ new #[Title('All booking requests')] class extends ScheduleDispatchList {
 
         Flux::modal('confirm-completion')->close();
         Flux::toast(variant: 'success', text: __('Request :id marked as completed.', ['id' => $bookingRequest['id']]));
-    }
-
-    /**
-     * Ask for confirmation before cancelling a request.
-     */
-    public function startCancellation(string $id): void
-    {
-        abort_unless($this->selectBookingRequestOrFail($id)['status']->isCancellable(), 403);
-
-        $this->cancellationReason = '';
-        $this->resetErrorBag();
-
-        Flux::modal('confirm-cancellation')->show();
-    }
-
-    /**
-     * Cancel the selected request with a required reason.
-     */
-    public function cancelBookingRequest(): void
-    {
-        $bookingRequest = $this->selectedBookingRequestOrFail();
-
-        abort_unless($bookingRequest['status']->isCancellable(), 403);
-
-        $this->validate(
-            ['cancellationReason' => ['required', 'string', 'max:255']],
-            attributes: ['cancellationReason' => __('reason')],
-        );
-
-        app(BookingRequestStore::class)->cancel($bookingRequest['id'], trim($this->cancellationReason));
-
-        $this->refreshBookingRequests();
-
-        Flux::modal('confirm-cancellation')->close();
-        Flux::toast(variant: 'warning', text: __('Request :id cancelled.', ['id' => $bookingRequest['id']]));
     }
 }; ?>
 
@@ -156,9 +123,9 @@ new #[Title('All booking requests')] class extends ScheduleDispatchList {
                                     <flux:button size="sm" variant="ghost" icon="ellipsis-horizontal" inset="top bottom" :aria-label="__('Actions for :id', ['id' => $bookingRequest['id']])" />
                                     <flux:menu>
                                         <flux:menu.item icon="eye" wire:click="showBookingRequest('{{ $bookingRequest['id'] }}')">{{ __('View details') }}</flux:menu.item>
-                                        @if (in_array($status, [BookingStatus::Pending, BookingStatus::Approved], true))
+                                        @if ($this->isDispatchable($bookingRequest))
                                             <flux:menu.item icon="truck" wire:click="startDispatch('{{ $bookingRequest['id'] }}')">
-                                                {{ $status === BookingStatus::Approved ? __('Reassign vehicle & driver') : __('Assign vehicle & driver') }}
+                                                {{ $bookingRequest['vehicle'] !== null ? __('Reassign vehicle & driver') : __('Assign vehicle & driver') }}
                                             </flux:menu.item>
                                         @endif
                                         @if ($this->canSubmitSchedule($bookingRequest))
@@ -166,13 +133,6 @@ new #[Title('All booking requests')] class extends ScheduleDispatchList {
                                         @endif
                                         @if ($status === BookingStatus::Approved)
                                             <flux:menu.item icon="flag" wire:click="startCompletion('{{ $bookingRequest['id'] }}')">{{ __('Mark as completed') }}</flux:menu.item>
-                                        @endif
-                                        @if ($status === BookingStatus::Pending)
-                                            <flux:menu.item icon="hand-thumb-down" wire:click="startRejection('{{ $bookingRequest['id'] }}')">{{ __('Reject') }}</flux:menu.item>
-                                        @endif
-                                        @if ($status->isCancellable())
-                                            <flux:menu.separator />
-                                            <flux:menu.item icon="x-mark" variant="danger" wire:click="startCancellation('{{ $bookingRequest['id'] }}')">{{ __('Cancel request') }}</flux:menu.item>
                                         @endif
                                     </flux:menu>
                                 </flux:dropdown>
@@ -204,7 +164,7 @@ new #[Title('All booking requests')] class extends ScheduleDispatchList {
                     <flux:modal.close>
                         <flux:button variant="ghost">{{ __('Close') }}</flux:button>
                     </flux:modal.close>
-                    @if (in_array($selectedRequest['status'], [BookingStatus::Pending, BookingStatus::Approved], true))
+                    @if ($this->isDispatchable($selectedRequest))
                         <flux:button icon="truck" wire:click="startDispatch('{{ $selectedRequest['id'] }}')">{{ __('Assign vehicle & driver') }}</flux:button>
                     @endif
                     @if ($this->canSubmitSchedule($selectedRequest))
@@ -221,23 +181,6 @@ new #[Title('All booking requests')] class extends ScheduleDispatchList {
     {{-- Send schedule(s) to the Head of Admin --}}
     <x-admin.submit-schedule-modal :schedules="$isSubmittingAllSchedules ? $this->draftSchedules : array_filter([$this->selectedBookingRequest])" />
 
-    {{-- Confirm rejection --}}
-    <flux:modal name="confirm-rejection" class="w-full max-w-md">
-        <form wire:submit="rejectBookingRequest" class="space-y-6">
-            <div>
-                <flux:heading size="lg">{{ __('Reject request :id?', ['id' => $selectedId]) }}</flux:heading>
-                <flux:text class="mt-1">{{ __('The booker will see your reason on their booking page.') }}</flux:text>
-            </div>
-            <flux:textarea wire:model="rejectionReason" :label="__('Reason')" rows="3" />
-            <div class="flex justify-end gap-2">
-                <flux:modal.close>
-                    <flux:button variant="ghost">{{ __('Back') }}</flux:button>
-                </flux:modal.close>
-                <flux:button type="submit" variant="danger">{{ __('Reject') }}</flux:button>
-            </div>
-        </form>
-    </flux:modal>
-
     {{-- Confirm completion --}}
     <flux:modal name="confirm-completion" class="w-full max-w-md">
         <div class="space-y-6">
@@ -252,22 +195,5 @@ new #[Title('All booking requests')] class extends ScheduleDispatchList {
                 <flux:button variant="primary" wire:click="completeBookingRequest" data-test="confirm-complete-button">{{ __('Mark as completed') }}</flux:button>
             </div>
         </div>
-    </flux:modal>
-
-    {{-- Confirm cancellation --}}
-    <flux:modal name="confirm-cancellation" class="w-full max-w-md">
-        <form wire:submit="cancelBookingRequest" class="space-y-6">
-            <div>
-                <flux:heading size="lg">{{ __('Cancel request :id?', ['id' => $selectedId]) }}</flux:heading>
-                <flux:text class="mt-1">{{ __('The booker will see your reason. This cannot be undone.') }}</flux:text>
-            </div>
-            <flux:textarea wire:model="cancellationReason" :label="__('Reason')" rows="2" />
-            <div class="flex justify-end gap-2">
-                <flux:modal.close>
-                    <flux:button variant="ghost">{{ __('Keep request') }}</flux:button>
-                </flux:modal.close>
-                <flux:button type="submit" variant="danger">{{ __('Cancel request') }}</flux:button>
-            </div>
-        </form>
     </flux:modal>
 </x-pages::admin.layout>

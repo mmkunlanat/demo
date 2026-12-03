@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Contracts\BookingRequestStore;
+use App\Contracts\StaffDirectory;
 use App\Enums\BookingStatus;
 use App\Enums\ScheduleReviewStatus;
 use App\Enums\TripIssue;
@@ -28,9 +29,9 @@ use InvalidArgumentException;
  *
  * @phpstan-type StoredTripLogEntry array{at: string, kind: 'progress'|'issue'|'note', progress: ?string, issue: ?string, note: ?string, by: ?string}
  * @phpstan-type StoredReviewLogEntry array{at: string, status: string, note: ?string, by: ?string}
- * @phpstan-type StoredBookingStop array{detail: string, time: ?string, passengers: int, place: string}
- * @phpstan-type StoredBookingRequestChanges array{travel_date?: string, departure_time?: string, return_time?: ?string, origin?: string, destination?: string, passengers?: int, purpose?: string, notes?: ?string, stops?: list<StoredBookingStop>, stop_completions?: list<?string>, status?: string, vehicle?: ?string, driver?: ?string, status_note?: ?string, approver_name?: ?string, decided_at?: ?string, trip_progress?: ?string, trip_log?: list<StoredTripLogEntry>, schedule_review?: ?string, review_log?: list<StoredReviewLogEntry>}
- * @phpstan-type StoredBookingRequest array{id: string, requester_id: ?int, requester_name: string, requester_department: ?string, requester_phone?: ?string, preferred_driver?: ?string, booking_date?: ?string, travel_date: string, departure_time: string, return_time: ?string, origin: string, destination: string, passengers: int, purpose: string, notes: ?string, stops?: list<StoredBookingStop>, stop_completions?: list<?string>, status: string, vehicle: ?string, driver: ?string, status_note: ?string, approver_name: ?string, decided_at: ?string, trip_progress: ?string, trip_log: list<StoredTripLogEntry>, schedule_review: ?string, review_log: list<StoredReviewLogEntry>, created_at: string, updated_at: string}
+ * @phpstan-type StoredBookingStop array{detail: string, time: ?string, passengers: int, place: string, added_by?: ?string}
+ * @phpstan-type StoredBookingRequestChanges array{related_departments?: list<string>, travel_date?: string, departure_time?: string, return_time?: ?string, origin?: string, destination?: string, passengers?: int, purpose?: string, notes?: ?string, stops?: list<StoredBookingStop>, stop_completions?: list<?string>, status?: string, vehicle?: ?string, driver?: ?string, status_note?: ?string, approver_name?: ?string, decided_at?: ?string, trip_progress?: ?string, trip_log?: list<StoredTripLogEntry>, schedule_review?: ?string, review_log?: list<StoredReviewLogEntry>}
+ * @phpstan-type StoredBookingRequest array{id: string, parent_id?: ?string, requester_id: ?int, requester_name: string, requester_department: ?string, related_departments?: list<string>, requester_phone?: ?string, preferred_driver?: ?string, booking_date?: ?string, travel_date: string, departure_time: string, return_time: ?string, origin: string, destination: string, passengers: int, purpose: string, notes: ?string, stops?: list<StoredBookingStop>, stop_completions?: list<?string>, status: string, vehicle: ?string, driver: ?string, status_note: ?string, approver_name: ?string, decided_at: ?string, trip_progress: ?string, trip_log: list<StoredTripLogEntry>, schedule_review: ?string, review_log: list<StoredReviewLogEntry>, created_at: string, updated_at: string}
  */
 class SessionBookingRequestStore implements BookingRequestStore
 {
@@ -66,6 +67,18 @@ class SessionBookingRequestStore implements BookingRequestStore
         return array_values(array_filter(
             $this->all(),
             fn (array $bookingRequest): bool => $bookingRequest['requester_id'] === $requester->id,
+        ));
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    public function forDepartment(string $department): array
+    {
+        return array_values(array_filter(
+            $this->all(),
+            fn (array $bookingRequest): bool => $bookingRequest['requester_department'] === $department
+                || in_array($department, $bookingRequest['related_departments'], true),
         ));
     }
 
@@ -155,6 +168,7 @@ class SessionBookingRequestStore implements BookingRequestStore
             'requester_id' => $requester->id,
             'requester_name' => filled($attributes['requester_name'] ?? null) ? $attributes['requester_name'] : $requester->name,
             'requester_department' => $attributes['requester_department'] ?? null,
+            'related_departments' => $this->onlyRelatedDepartments($attributes['related_departments'] ?? [], $attributes['requester_department'] ?? null),
             'requester_phone' => $attributes['requester_phone'] ?? null,
             'preferred_driver' => $attributes['preferred_driver'] ?? null,
             'booking_date' => $attributes['booking_date'] ?? null,
@@ -183,6 +197,10 @@ class SessionBookingRequestStore implements BookingRequestStore
     public function update(string $id, array $attributes): array
     {
         $changes = $this->onlyTripDetails($attributes);
+
+        if (array_key_exists('related_departments', $attributes)) {
+            $changes['related_departments'] = $this->onlyRelatedDepartments($attributes['related_departments'], $this->storedOrFail($id)['requester_department']);
+        }
 
         // An edit without mission rows (e.g. the booker's edit modal) keeps the stored rows
         // and mirrors the edited purpose / destination into the first one.
@@ -222,6 +240,32 @@ class SessionBookingRequestStore implements BookingRequestStore
             'decided_at' => $keepsApproverDecision ? $current['decided_at'] : Date::now()->toIso8601String(),
             ...$this->assignmentProgress($id, $driver, $vehicle, $assignedBy),
             ...$this->assignmentReview($id, $vehicle, $driver, $departureTime, $returnTime ?: null, $assignedBy),
+        ]);
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    public function correctTrip(string $id, array $changes, User $changedBy): array
+    {
+        $current = $this->storedOrFail($id);
+        $changes = array_intersect_key($changes, array_flip(['vehicle', 'driver', 'departure_time', 'return_time', 'requester_department', 'requester_name']));
+
+        $vehicle = $changes['vehicle'] ?? (string) $current['vehicle'];
+        $driver = $changes['driver'] ?? (string) $current['driver'];
+        $departureTime = $changes['departure_time'] ?? $current['departure_time'];
+        $returnTime = array_key_exists('return_time', $changes) ? ($changes['return_time'] ?: null) : $current['return_time'];
+
+        if (array_key_exists('return_time', $changes)) {
+            $changes['return_time'] = $returnTime;
+        }
+
+        $isUnderWay = $current['status'] === BookingStatus::Approved->value;
+
+        return $this->modify($id, [
+            ...$changes,
+            ...($isUnderWay && $current['vehicle'] !== null ? $this->assignmentProgress($id, $driver, $vehicle, $changedBy) : []),
+            ...($current['vehicle'] !== null ? $this->assignmentReview($id, $vehicle, $driver, $departureTime, $returnTime, $changedBy) : []),
         ]);
     }
 
@@ -313,12 +357,10 @@ class SessionBookingRequestStore implements BookingRequestStore
         $record = $this->storedOrFail($id);
         $completions = $this->stopCompletionsWith($record, $index, Date::now()->toIso8601String());
 
-        $trip = $this->modify($id, [
+        return $this->modify($id, [
             'stop_completions' => $completions,
             'trip_log' => $this->appendLog($id, 'note', null, null, __('Destination :number done: :place', ['number' => $index + 1, 'place' => $this->stopPlaceOf($record, $index)]), $by),
         ]);
-
-        return in_array(null, $completions, true) ? $trip : $this->advanceTrip($id, TripProgress::Delivered, null, $by);
     }
 
     /**
@@ -333,6 +375,286 @@ class SessionBookingRequestStore implements BookingRequestStore
             'stop_completions' => $completions,
             'trip_log' => $this->appendLog($id, 'note', null, null, __('Destination :number marked not done: :place', ['number' => $index + 1, 'place' => $this->stopPlaceOf($record, $index)]), $by),
         ]);
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    public function splitStops(string $id, array $indexes): array
+    {
+        $record = $this->storedOrFail($id);
+        $stops = $record['stops'] ?? [];
+        $indexes = array_values(array_unique($indexes));
+        sort($indexes);
+
+        if ($record['status'] !== BookingStatus::Approved->value || $record['vehicle'] !== null) {
+            throw new InvalidArgumentException("Booking request [{$id}] is not waiting for a vehicle.");
+        }
+
+        if ($indexes === [] || array_diff($indexes, array_keys($stops === [] ? [0 => null] : $stops)) !== []) {
+            throw new InvalidArgumentException("Booking request [{$id}] has no such stops.");
+        }
+
+        if ($stops === [] || count($indexes) === count($stops)) {
+            return $this->hydrate($record);
+        }
+
+        $chosen = array_values(array_intersect_key($stops, array_flip($indexes)));
+        $remaining = array_values(array_diff_key($stops, array_flip($indexes)));
+        $partId = $this->nextPartIdentifier($record['parent_id'] ?? $record['id']);
+        $now = Date::now()->toIso8601String();
+
+        $records = $this->records();
+        $records[$id] = [...$record, ...$this->stopSummary($remaining, $record['departure_time']), 'updated_at' => $now];
+        $records[$partId] = [
+            ...$record,
+            ...$this->stopSummary($chosen, $record['departure_time']),
+            'id' => $partId,
+            'parent_id' => $record['parent_id'] ?? $record['id'],
+            'stop_completions' => [],
+            'trip_log' => [],
+            'review_log' => [],
+            'created_at' => $now,
+            'updated_at' => $now,
+        ];
+
+        $this->persist($records);
+
+        return $this->hydrate($records[$partId]);
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    public function addStop(string $id, array $stop, User $addedBy): array
+    {
+        $record = $this->storedOrFail($id);
+        $stops = [...$this->stopsOrImplicitStop($record), [
+            'detail' => $stop['detail'],
+            'time' => $stop['time'] ?: null,
+            'passengers' => (int) $stop['passengers'],
+            'place' => $stop['place'],
+            'added_by' => $addedBy->name,
+        ]];
+
+        return $this->modify($id, [
+            ...$this->stopSummary($stops, $record['departure_time']),
+            'departure_time' => $record['departure_time'],
+            'stop_completions' => [],
+            ...$this->reviewAfterStopChange($id, $addedBy),
+        ]);
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    public function insertStop(string $id, int $afterIndex, array $stop, User $addedBy): array
+    {
+        $record = $this->storedOrFail($id);
+        $stops = $this->stopsOrImplicitStop($record);
+        $position = max(0, min(count($stops), $afterIndex + 1));
+
+        array_splice($stops, $position, 0, [[
+            'detail' => $stop['detail'],
+            'time' => $stop['time'] ?: null,
+            'passengers' => max(1, (int) $stop['passengers']),
+            'place' => $stop['place'],
+            'added_by' => $addedBy->name,
+        ]]);
+
+        return $this->modify($id, [
+            ...$this->stopSummary($stops, $record['departure_time']),
+            'departure_time' => $record['departure_time'],
+            'stop_completions' => [],
+            ...$this->reviewAfterStopChange($id, $addedBy),
+        ]);
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    public function updateStop(string $id, int $index, array $stop, User $changedBy): array
+    {
+        $record = $this->storedOrFail($id);
+        $stops = $this->stopsOrImplicitStop($record);
+
+        if (! array_key_exists($index, $stops)) {
+            throw new InvalidArgumentException("Trip [{$id}] has no stop {$index}.");
+        }
+
+        $stops[$index] = [
+            ...$stops[$index],
+            'detail' => $stop['detail'],
+            'time' => $stop['time'] ?: null,
+            'passengers' => max(1, (int) $stop['passengers']),
+            'place' => $stop['place'],
+        ];
+
+        return $this->modify($id, [
+            ...$this->stopSummary($stops, $record['departure_time']),
+            'departure_time' => $record['departure_time'],
+            ...$this->reviewAfterStopChange($id, $changedBy),
+        ]);
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    public function changeTravelDate(string $id, string $travelDate, User $changedBy): array
+    {
+        $record = $this->storedOrFail($id);
+
+        if ($record['status'] !== BookingStatus::Approved->value || ! in_array($record['trip_progress'], [null, TripProgress::Assigned->value], true)) {
+            throw new InvalidArgumentException("Trip [{$id}] can no longer change its date.");
+        }
+
+        return $this->modify($id, [
+            'travel_date' => $travelDate,
+            'trip_log' => $this->appendLog($id, 'note', null, null, __('Travel date moved from :from to :to', ['from' => $record['travel_date'], 'to' => $travelDate]), $changedBy->name),
+            ...$this->reviewAfterStopChange($id, $changedBy),
+        ]);
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    public function removeStop(string $id, int $index, User $removedBy): array
+    {
+        $record = $this->storedOrFail($id);
+        $stops = $this->stopsOrImplicitStop($record);
+
+        if (count($stops) < 2 || ! array_key_exists($index, $stops)) {
+            throw new InvalidArgumentException("Trip [{$id}] cannot lose stop {$index}.");
+        }
+
+        $removed = $stops[$index];
+        unset($stops[$index]);
+        $stops = array_values($stops);
+
+        $trip = $this->modify($id, [
+            ...$this->stopSummary($stops, $record['departure_time']),
+            'departure_time' => $record['departure_time'],
+            'stop_completions' => [],
+            ...$this->reviewAfterStopChange($id, $removedBy),
+        ]);
+
+        if (filled($removed['added_by'] ?? null)) {
+            return $trip;
+        }
+
+        $records = $this->records();
+        $partId = $this->nextPartIdentifier($record['parent_id'] ?? $record['id']);
+        $now = Date::now()->toIso8601String();
+
+        $records[$partId] = [
+            ...$records[$id],
+            ...$this->stopSummary([$removed], $record['departure_time']),
+            'id' => $partId,
+            'parent_id' => $record['parent_id'] ?? $record['id'],
+            'vehicle' => null,
+            'driver' => null,
+            'stop_completions' => [],
+            'trip_progress' => null,
+            'trip_log' => [],
+            'schedule_review' => null,
+            'review_log' => [],
+            'created_at' => $now,
+            'updated_at' => $now,
+        ];
+
+        $this->persist($records);
+
+        return $trip;
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    public function unassign(string $id, User $removedBy): array
+    {
+        $record = $this->storedOrFail($id);
+
+        if ($record['status'] !== BookingStatus::Approved->value) {
+            throw new InvalidArgumentException("Booking request [{$id}] is not an approved trip.");
+        }
+
+        return $this->modify($id, [
+            'vehicle' => null,
+            'driver' => null,
+            'trip_progress' => null,
+            'stop_completions' => [],
+            'schedule_review' => null,
+            'trip_log' => $this->appendLog($id, 'note', null, null, __('Taken off the vehicle schedule: :vehicle', ['vehicle' => (string) $record['vehicle']]), $removedBy->name),
+        ]);
+    }
+
+    /**
+     * The stored stops, or the single destination of a request without mission rows as one stop.
+     *
+     * @param  StoredBookingRequest  $record
+     * @return list<StoredBookingStop>
+     */
+    protected function stopsOrImplicitStop(array $record): array
+    {
+        return ($record['stops'] ?? []) !== []
+            ? $record['stops']
+            : [['detail' => $record['purpose'], 'time' => $record['departure_time'], 'passengers' => $record['passengers'], 'place' => $record['destination']]];
+    }
+
+    /**
+     * A schedule already sent for review or approved goes back to draft when its stops change.
+     *
+     * @return array{schedule_review?: string, review_log?: list<StoredReviewLogEntry>}
+     */
+    protected function reviewAfterStopChange(string $id, User $changedBy): array
+    {
+        $review = ScheduleReviewStatus::tryFrom((string) $this->storedOrFail($id)['schedule_review']);
+
+        if (! in_array($review, [ScheduleReviewStatus::PendingReview, ScheduleReviewStatus::Approved], true)) {
+            return [];
+        }
+
+        return [
+            'schedule_review' => ScheduleReviewStatus::Draft->value,
+            'review_log' => $this->appendReviewLog($id, ScheduleReviewStatus::Draft, __('The stops changed. Send the schedule for review again.'), $changedBy->name),
+        ];
+    }
+
+    /**
+     * The stops of a request (or part) with the single-trip fields mirrored from them:
+     * the first stop's place and detail, the largest head count, and the first stop's time.
+     *
+     * @param  list<StoredBookingStop>  $stops
+     * @return array{stops: list<StoredBookingStop>, destination: string, purpose: string, passengers: int, departure_time: string}
+     */
+    protected function stopSummary(array $stops, string $fallbackDepartureTime): array
+    {
+        if ($stops === []) {
+            throw new InvalidArgumentException('A request or part needs at least one stop.');
+        }
+
+        return [
+            'stops' => $stops,
+            'destination' => $stops[0]['place'],
+            'purpose' => $stops[0]['detail'],
+            'passengers' => max(array_column($stops, 'passengers')),
+            'departure_time' => $stops[0]['time'] ?? $fallbackDepartureTime,
+        ];
+    }
+
+    /**
+     * The next free part reference of a request, e.g. BK-0005-2.
+     */
+    protected function nextPartIdentifier(string $rootId): string
+    {
+        $records = $this->records();
+        $number = 2;
+
+        while (isset($records["{$rootId}-{$number}"])) {
+            $number++;
+        }
+
+        return "{$rootId}-{$number}";
     }
 
     /**
@@ -565,6 +887,20 @@ class SessionBookingRequestStore implements BookingRequestStore
     }
 
     /**
+     * The distinct related departments, leaving out the requester's own department.
+     *
+     * @param  list<string>  $departments
+     * @return list<string>
+     */
+    protected function onlyRelatedDepartments(array $departments, ?string $requesterDepartment): array
+    {
+        return array_values(array_unique(array_filter(
+            array_map(trim(...), $departments),
+            fn (string $department): bool => $department !== '' && $department !== $requesterDepartment,
+        )));
+    }
+
+    /**
      * Keep only the mission row fields.
      *
      * @param  list<BookingStop>  $stops
@@ -590,9 +926,11 @@ class SessionBookingRequestStore implements BookingRequestStore
     {
         return [
             'id' => $record['id'],
+            'parent_id' => $record['parent_id'] ?? null,
             'requester_id' => $record['requester_id'],
             'requester_name' => $record['requester_name'],
             'requester_department' => $record['requester_department'],
+            'related_departments' => $record['related_departments'] ?? [],
             'requester_phone' => $record['requester_phone'] ?? null,
             'preferred_driver' => $record['preferred_driver'] ?? null,
             'booking_date' => $record['booking_date'] ?? null,
@@ -642,10 +980,11 @@ class SessionBookingRequestStore implements BookingRequestStore
     {
         $today = Date::today();
         $user = $this->auth->user();
+        $myDepartment = $user instanceof User ? app(StaffDirectory::class)->departmentOf($user) : null;
         $mine = [
             'id' => $user instanceof User ? $user->id : null,
             'name' => $user instanceof User ? $user->name : 'ผู้ใช้ตัวอย่าง',
-            'department' => null,
+            'department' => $myDepartment,
         ];
         $somying = ['id' => null, 'name' => 'สมหญิง รักงาน', 'department' => 'ฝ่ายขาย'];
         $wichai = ['id' => null, 'name' => 'วิชัย มั่นคง', 'department' => 'ฝ่ายวิศวกรรม'];
@@ -657,10 +996,13 @@ class SessionBookingRequestStore implements BookingRequestStore
         $samples = [
             $this->sampleRecord('BK-0001', $mine, $today->subDays(6), '08:30', '16:00', 'ท่าอากาศยานสุวรรณภูมิ', 3, 'รับคู่ค้าที่มาเยี่ยมชมบริษัท', null, BookingStatus::Completed, 9, 'Toyota Fortuner · กข 1234', 'ประเสริฐ วงศ์ดี', $manager, progress: TripProgress::Delivered, review: $approved),
             $this->sampleRecord('BK-0002', $mine, $today->addDays(2), '09:00', '12:30', 'สาขาบางนา', 2, 'ตรวจสอบสาขาประจำไตรมาส', 'ขอนำโปรเจกเตอร์ไปด้วย', BookingStatus::Approved, 3, 'Honda City · ขค 5678', 'สมชาย ใจดี', $manager, progress: TripProgress::Accepted, review: $approved),
-            $this->sampleRecord('BK-0003', $mine, $today->addDays(4), '13:00', null, 'โรงงานชลบุรี', 5, 'ตรวจหน้างานร่วมกับฝ่ายวิศวกรรม', null, BookingStatus::Rejected, 2, approverName: $manager, statusNote: 'ไม่มีรถตู้ว่างในวันดังกล่าว'),
+            $this->sampleRecord('BK-0003', $mine, $today->addDays(4), '13:00', null, 'โรงงานชลบุรี', 5, 'ตรวจหน้างานร่วมกับฝ่ายวิศวกรรม', null, BookingStatus::Rejected, 2, approverName: $manager, statusNote: 'ไม่มีรถตู้ว่างในวันดังกล่าว', relatedDepartments: ['ฝ่ายวิศวกรรม']),
             $this->sampleRecord('BK-0004', $mine, $today->addDays(7), '07:15', '18:00', 'คลังสินค้าอยุธยา', 4, 'ตรวจนับสต็อกสินค้า', 'ออกเดินทางเช้าเพื่อเลี่ยงรถติด', BookingStatus::Pending, 1),
-            $this->sampleRecord('BK-0005', $somying, $today->addDay(), '10:00', '15:30', 'ศูนย์ประชุมสิริกิติ์', 6, 'ออกบูธงานแสดงสินค้า', 'มีอุปกรณ์บูธ 3 กล่อง', BookingStatus::Pending, 1),
-            $this->sampleRecord('BK-0006', $wichai, $today->addDays(3), '06:00', '19:00', 'โรงงานระยอง', 3, 'ซ่อมบำรุงเครื่องจักร', null, BookingStatus::Pending, 0),
+            $this->sampleRecord('BK-0005', $somying, $today->addDay(), '10:00', '15:30', 'ศูนย์ประชุมสิริกิติ์', 6, 'ออกบูธงานแสดงสินค้า', 'มีอุปกรณ์บูธ 3 กล่อง', BookingStatus::Pending, 1, stops: [
+                ['detail' => 'ออกบูธงานแสดงสินค้า', 'time' => '10:00', 'passengers' => 6, 'place' => 'ศูนย์ประชุมสิริกิติ์'],
+                ['detail' => 'รับอุปกรณ์บูธเพิ่มเติม', 'time' => '13:30', 'passengers' => 2, 'place' => 'บจก. ไทยเอ็กซ์โป (บางนา)'],
+            ]),
+            $this->sampleRecord('BK-0006', $wichai, $today->addDays(3), '06:00', '19:00', 'โรงงานระยอง', 3, 'ซ่อมบำรุงเครื่องจักร', null, BookingStatus::Pending, 0, relatedDepartments: $myDepartment === null ? [] : [$myDepartment]),
             $this->sampleRecord('BK-0007', $napa, $today->subDays(3), '13:30', '16:30', 'มหาวิทยาลัยเกษตรศาสตร์', 2, 'งานรับสมัครนักศึกษาฝึกงาน', null, BookingStatus::Completed, 8, 'Honda City · ขค 5678', 'สมชาย ใจดี', $manager, progress: TripProgress::Delivered, review: $approved),
             $this->sampleRecord('BK-0008', $somying, $today, '13:00', '16:00', 'บจก. สยามพาณิชย์ (สีลม)', 3, 'นำเสนอสินค้าให้ลูกค้า', 'รับที่ล็อบบี้ชั้น 1', BookingStatus::Approved, 1, 'Toyota Fortuner · กข 1234', 'สมชาย ใจดี', $manager, progress: TripProgress::Assigned, review: $approved),
             $this->sampleRecord('BK-0009', $napa, $today->addDay(), '08:00', '12:00', 'โรงแรมเซ็นทารา แกรนด์ (ลาดพร้าว)', 8, 'อบรมพนักงานใหม่นอกสถานที่', null, BookingStatus::Approved, 2, 'Toyota Commuter · ฮข 4821', 'อนุชา แก้วมณี', $manager, progress: TripProgress::Assigned, review: ScheduleReviewStatus::PendingReview),
@@ -674,6 +1016,8 @@ class SessionBookingRequestStore implements BookingRequestStore
      * Build one sample record. Every sample starts from head office.
      *
      * @param  array{id: ?int, name: string, department: ?string}  $requester
+     * @param  list<string>  $relatedDepartments
+     * @param  list<StoredBookingStop>  $stops
      * @return StoredBookingRequest
      */
     protected function sampleRecord(
@@ -694,6 +1038,8 @@ class SessionBookingRequestStore implements BookingRequestStore
         ?string $statusNote = null,
         ?TripProgress $progress = null,
         ?ScheduleReviewStatus $review = null,
+        array $relatedDepartments = [],
+        array $stops = [],
     ): array {
         $createdAt = Date::now()->subDays($createdDaysAgo)->toIso8601String();
 
@@ -702,6 +1048,7 @@ class SessionBookingRequestStore implements BookingRequestStore
             'requester_id' => $requester['id'],
             'requester_name' => $requester['name'],
             'requester_department' => $requester['department'],
+            'related_departments' => $this->onlyRelatedDepartments($relatedDepartments, $requester['department']),
             'travel_date' => $travelDate->toDateString(),
             'departure_time' => $departureTime,
             'return_time' => $returnTime,
@@ -710,6 +1057,7 @@ class SessionBookingRequestStore implements BookingRequestStore
             'passengers' => $passengers,
             'purpose' => $purpose,
             'notes' => $notes,
+            'stops' => $stops,
             'status' => $status->value,
             'vehicle' => $vehicle,
             'driver' => $driver,

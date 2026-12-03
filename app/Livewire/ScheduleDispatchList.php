@@ -164,13 +164,14 @@ abstract class ScheduleDispatchList extends BookingDispatchList
     }
 
     /**
-     * Determine whether a request can be given a vehicle, driver and times.
+     * Determine whether a request can be given a vehicle, driver and times: only once the
+     * department head has approved it. The admin team arranges vehicles; it never approves.
      *
      * @param  BookingRequest  $bookingRequest
      */
     protected function isDispatchable(array $bookingRequest): bool
     {
-        return in_array($bookingRequest['status'], [BookingStatus::Pending, BookingStatus::Approved], true);
+        return $bookingRequest['status'] === BookingStatus::Approved;
     }
 
     /**

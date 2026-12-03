@@ -67,21 +67,21 @@ test('the today tab shows only today\'s trips with who approved the schedule', f
         ->assertDontSee(['BK-0002', 'BK-0007']);
 });
 
-test('the next day tab says when its schedule is still waiting for the approver', function () {
+test('the next day tab shows a job as soon as it is assigned, locked until its schedule is approved', function () {
     $store = app(BookingRequestStore::class);
     $store->assign('BK-0005', auth()->user(), 'Hyundai H-1 · งจ 9012', 'สมชาย ใจดี', '10:00', '15:30');
 
     Livewire::test('pages::driver.index', ['tab' => 'next'])
-        ->assertSeeHtml('data-test="next-day-waiting"')
-        ->assertSee('ฉบับร่าง (แอดมินยังไม่ส่งตรวจ)')
-        ->assertDontSee('BK-0005');
+        ->assertSee(['BK-0005', 'รอยืนยันตาราง'])
+        ->assertSeeHtml(['data-test="awaiting-confirmation-BK-0005"', 'data-test="accept-locked-BK-0005"'])
+        ->assertDontSeeHtml('data-test="accept-BK-0005"');
 
     $store->submitSchedule('BK-0005', auth()->user());
     $store->approveSchedule('BK-0005', auth()->user());
 
     Livewire::test('pages::driver.index', ['tab' => 'next'])
-        ->assertDontSeeHtml('data-test="next-day-waiting"')
-        ->assertSee('BK-0005');
+        ->assertDontSeeHtml('data-test="awaiting-confirmation-BK-0005"')
+        ->assertSeeHtml('data-test="accept-BK-0005"');
 });
 
 test('a driver whose name matches the signed-in user sees their own trips', function () {
@@ -93,7 +93,7 @@ test('a driver whose name matches the signed-in user sees their own trips', func
         ->assertDontSee('BK-0008');
 });
 
-test('a driver accepts, sets off, finishes each destination in order and the last one closes the trip', function () {
+test('a driver accepts, sets off, finishes each destination in order, then finishes the job', function () {
     $trip = twoStopTripFor(now()->toDateString());
 
     Livewire::test('pages::driver.index')->call('startTrip', $trip['id'])->assertForbidden();
@@ -117,7 +117,18 @@ test('a driver accepts, sets off, finishes each destination in order and the las
         ->and($halfway['stop_completions'][0])->toBe(now()->toIso8601String())
         ->and($halfway['stop_completions'][1] ?? null)->toBeNull();
 
-    $component->call('completeStop', $trip['id'], 1);
+    $component->call('finishTrip', $trip['id'])->assertForbidden();
+
+    $component = Livewire::test('pages::driver.index')
+        ->call('completeStop', $trip['id'], 1)
+        ->assertSeeHtml('data-test="finish-'.$trip['id'].'"');
+
+    $allStopsDone = app(BookingRequestStore::class)->find($trip['id']);
+    expect($allStopsDone['status'])->toBe(BookingStatus::Approved)
+        ->and($allStopsDone['trip_progress'])->toBe(TripProgress::EnRoute)
+        ->and($allStopsDone['stop_completions'])->not->toContain(null);
+
+    $component->call('finishTrip', $trip['id'])->assertHasNoErrors();
 
     $finished = app(BookingRequestStore::class)->find($trip['id']);
     expect($finished['status'])->toBe(BookingStatus::Completed)
@@ -127,7 +138,7 @@ test('a driver accepts, sets off, finishes each destination in order and the las
     $component->assertSee('ปฏิบัติภารกิจเสร็จสิ้นครบทุกจุดหมายแล้ว (2/2 งาน)');
 });
 
-test('the last finished destination can be undone only while the trip is open', function () {
+test('the last finished destination can be undone until the job is finished', function () {
     $trip = twoStopTripFor(now()->toDateString());
     $component = Livewire::test('pages::driver.index')
         ->call('acceptTrip', $trip['id'])
@@ -139,17 +150,24 @@ test('the last finished destination can be undone only while the trip is open', 
 
     $component->call('completeStop', $trip['id'], 0)
         ->call('completeStop', $trip['id'], 1)
+        ->call('undoStop', $trip['id'], 1);
+
+    expect(app(BookingRequestStore::class)->find($trip['id'])['stop_completions'][1])->toBeNull();
+
+    $component->call('completeStop', $trip['id'], 1)
+        ->call('finishTrip', $trip['id'])
         ->call('undoStop', $trip['id'], 1)
         ->assertForbidden();
 
     expect(app(BookingRequestStore::class)->find($trip['id'])['status'])->toBe(BookingStatus::Completed);
 });
 
-test('a trip without mission rows has one destination that closes it', function () {
+test('a trip without mission rows has one destination, then the job is finished', function () {
     Livewire::test('pages::driver.index')
         ->call('acceptTrip', 'BK-0008')
         ->call('startTrip', 'BK-0008')
-        ->call('completeStop', 'BK-0008', 0);
+        ->call('completeStop', 'BK-0008', 0)
+        ->call('finishTrip', 'BK-0008');
 
     expect(app(BookingRequestStore::class)->find('BK-0008')['status'])->toBe(BookingStatus::Completed);
 });
@@ -217,7 +235,7 @@ test('reassigning a trip to another driver resets its progress and needs a new s
         ->set('driverId', 'DR-001')
         ->assertDontSee('BK-0002')
         ->set('driverId', 'DR-004')
-        ->assertDontSee('BK-0002');
+        ->assertSeeHtml('data-test="accept-locked-BK-0002"');
 
     app(BookingRequestStore::class)->submitSchedule('BK-0002', auth()->user());
     app(BookingRequestStore::class)->approveSchedule('BK-0002', auth()->user());
@@ -227,10 +245,10 @@ test('reassigning a trip to another driver resets its progress and needs a new s
         ->assertSee('BK-0002');
 });
 
-test('a trip whose schedule is not approved yet is hidden from its driver', function () {
+test('a trip whose schedule is not approved yet is shown to its driver but cannot be accepted', function () {
     Livewire::test('pages::driver.index', ['tab' => 'all'])
         ->set('driverId', 'DR-003')
-        ->assertDontSee('BK-0009')
+        ->assertSeeHtml(['data-test="awaiting-confirmation-BK-0009"', 'data-test="accept-locked-BK-0009"'])
         ->call('acceptTrip', 'BK-0009')
         ->assertNotFound();
 });

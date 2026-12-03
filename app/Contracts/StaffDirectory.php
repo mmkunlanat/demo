@@ -3,6 +3,7 @@
 namespace App\Contracts;
 
 use App\Enums\UserRole;
+use App\Models\User;
 
 /**
  * The organisation's staff directory with each person's roles in the booking system.
@@ -45,6 +46,11 @@ interface StaffDirectory
      * @return StaffMember|null
      */
     public function findByEmail(string $email): ?array;
+
+    /**
+     * The department a signed-in user belongs to, from their staff record.
+     */
+    public function departmentOf(User $user): ?string;
 
     /**
      * @param  StaffMemberAttributes  $attributes

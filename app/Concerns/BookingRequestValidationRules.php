@@ -77,6 +77,20 @@ trait BookingRequestValidationRules
     }
 
     /**
+     * Get the rules for the other departments a request concerns (optional, known departments only).
+     *
+     * @param  list<string>  $departments
+     * @return array<string, array<int, mixed>>
+     */
+    protected function relatedDepartmentRules(array $departments): array
+    {
+        return [
+            'related_departments' => ['array'],
+            'related_departments.*' => ['string', 'distinct', Rule::in($departments)],
+        ];
+    }
+
+    /**
      * Get the custom validation messages for booking request fields.
      *
      * @return array<string, string>
@@ -117,6 +131,8 @@ trait BookingRequestValidationRules
             'booking_date' => __('booking date'),
             'requester_name' => __('requester name'),
             'requester_department' => __('department'),
+            'related_departments' => __('related departments'),
+            'related_departments.*' => __('related department'),
             'requester_phone' => __('contact phone number'),
             'preferred_driver' => __('driver'),
             'stops' => __('mission rows'),

@@ -1,5 +1,7 @@
 <?php
 
+use App\Contracts\BookingRequestStore;
+use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
@@ -47,4 +49,16 @@ expect()->extend('toBeOne', function () {
 function something()
 {
     // ..
+}
+
+/**
+ * Approve requests as their department head would, so the admin team may dispatch them.
+ */
+function approveByDepartmentHead(string ...$ids): void
+{
+    $departmentHead = User::factory()->create(['name' => 'หัวหน้าฝ่าย ทดสอบ']);
+
+    foreach ($ids as $id) {
+        app(BookingRequestStore::class)->approveRequest($id, $departmentHead);
+    }
 }

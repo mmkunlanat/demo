@@ -185,6 +185,12 @@
     margin: 10mm;
 }
 
+/* The vehicle schedule prints on one A4 portrait page; printSchedule() zooms it to fit. */
+@page fm-schedule {
+    size: A4 portrait !important;
+    margin: 4mm 6mm !important;
+}
+
 @media print {
     html.fm-printing,
     html.fm-printing body {
@@ -201,6 +207,31 @@
         display: block;
         page: fm-a4;
     }
+
+    html.fm-printing #fm-print-root.fm-print-schedule {
+        page: fm-schedule;
+        break-inside: avoid;
+    }
+
+    #fm-print-root.fm-print-schedule [data-test='schedule-sheet'] {
+        border: 0;
+        box-shadow: none;
+        padding: 0;
+    }
+
+    /* Column widths of the 7 printed columns on A4 portrait. */
+    #fm-print-root.fm-print-schedule table {
+        min-width: 0 !important;
+        table-layout: fixed;
+    }
+
+    #fm-print-root.fm-print-schedule .col-no { width: 6%; }
+    #fm-print-root.fm-print-schedule .col-plate { width: 22%; }
+    #fm-print-root.fm-print-schedule .col-code { width: 9%; }
+    #fm-print-root.fm-print-schedule .col-driver { width: 18%; }
+    #fm-print-root.fm-print-schedule .col-time { width: 12%; }
+    #fm-print-root.fm-print-schedule .col-dept { width: 14%; }
+    #fm-print-root.fm-print-schedule .col-booker { width: 19%; }
 
     #fm-print-root .fm-sheet {
         width: 100%;

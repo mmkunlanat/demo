@@ -61,10 +61,11 @@ enum BookingStatus: string
     }
 
     /**
-     * Determine whether the booker may still cancel a request with this status.
+     * Determine whether the booker may still cancel a request with this status:
+     * only while it waits for the department head's decision.
      */
-    public function isCancellable(): bool
+    public function isCancellableByBooker(): bool
     {
-        return in_array($this, [self::Pending, self::Approved], true);
+        return $this === self::Pending;
     }
 }
