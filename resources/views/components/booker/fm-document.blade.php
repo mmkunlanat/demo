@@ -64,6 +64,13 @@
         <span class="fm-field fm-grow">{{ $bookingRequest['driver'] ?? (($bookingRequest['preferred_driver'] ?? null) ?: '-') }}</span>
     </div>
 
+    @if (($bookingRequest['related_departments'] ?? []) !== [])
+        <div class="fm-line" data-test="fm-related-departments">
+            <span class="fm-label">{{ __('Related departments') }}</span>
+            <span class="fm-field fm-grow">{{ implode(', ', $bookingRequest['related_departments']) }}</span>
+        </div>
+    @endif
+
     <div class="fm-line">
         <span class="fm-label">{{ __('Date of use') }}</span>
         <span class="fm-field fm-short">{{ $travelDate->day }}</span>

@@ -17,7 +17,8 @@
     <div class="flex items-start gap-8 max-lg:flex-col">
         <div class="w-full lg:w-[230px] lg:shrink-0">
             <flux:navlist aria-label="{{ __('Administration') }}">
-                @foreach ([
+                @foreach (array_filter([
+                    auth()->user()->can('review-vehicle-schedules') ? ['route' => 'approver.schedules', 'icon' => 'table-cells', 'label' => __('Vehicle schedule (Spreadsheet)')] : null,
                     ['route' => 'admin.schedule', 'icon' => 'calendar-days', 'label' => __('Vehicle schedule'), 'badge' => count(app(\App\Contracts\BookingRequestStore::class)->activeSchedules(\App\Enums\ScheduleReviewStatus::ChangesRequested)) ?: null],
                     ['route' => 'admin.dashboard', 'icon' => 'chart-pie', 'label' => __('Overview')],
                     ['route' => 'admin.bookings', 'icon' => 'clipboard-document-list', 'label' => __('All booking requests')],
@@ -26,7 +27,7 @@
                     ['route' => 'admin.users', 'icon' => 'user-group', 'label' => __('Users & roles')],
                     ['route' => 'admin.reports', 'icon' => 'presentation-chart-bar', 'label' => __('Reports')],
                     ['route' => 'admin.settings', 'icon' => 'cog-6-tooth', 'label' => __('Settings & rules')],
-                ] as $item)
+                ]) as $item)
                     <flux:navlist.item
                         wire:key="admin-nav-{{ $item['route'] }}"
                         :icon="$item['icon']"

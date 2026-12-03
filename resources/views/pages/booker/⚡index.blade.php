@@ -2,6 +2,8 @@
 
 use App\Contracts\BookingRequestStore;
 use App\Contracts\DriverStore;
+use App\Contracts\StaffDirectory;
+use App\Enums\BookingStage;
 use App\Enums\BookingStatus;
 use App\Livewire\BookingRequestList;
 use App\Livewire\Forms\BookingRequestForm;
@@ -14,6 +16,7 @@ use Livewire\Attributes\Url;
  * @phpstan-import-type BookingRequest from BookingRequestStore
  *
  * @property-read array<string, string> $driverPhones
+ * @property-read string|null $viewerDepartment
  */
 new #[Title('Vehicle booking')] class extends BookingRequestList {
     public BookingRequestForm $editForm;
@@ -29,6 +32,23 @@ new #[Title('Vehicle booking')] class extends BookingRequestList {
      */
     #[Url(as: 'date', except: '')]
     public string $travelDate = '';
+
+    /**
+     * Whose requests are listed: the booker's own ("mine"), every request made for the
+     * booker's department ("department"), or other departments' requests naming it ("mentioned").
+     */
+    #[Url(as: 'view', except: 'mine')]
+    public string $scope = 'mine';
+
+    /**
+     * The request lists the booker can switch between.
+     *
+     * @return list<string>
+     */
+    public function scopes(): array
+    {
+        return ['mine', 'department', 'mentioned'];
+    }
 
     /**
      * Statuses that get a summary card (and can be filtered on) on this page.
@@ -53,16 +73,65 @@ new #[Title('Vehicle booking')] class extends BookingRequestList {
         if ($this->statusFilter !== '' && ! in_array(BookingStatus::tryFrom($this->statusFilter), $this->summaryStatuses(), true)) {
             $this->reset('statusFilter');
         }
+
+        if (! in_array($this->scope, $this->scopes(), true)) {
+            $this->reset('scope');
+        }
     }
 
     /**
-     * Only the requests made by the signed-in booker.
+     * The booker's own requests, or those of (or naming) their department, by the chosen scope.
      *
      * @return list<BookingRequest>
      */
     protected function loadBookingRequests(): array
     {
-        return app(BookingRequestStore::class)->forRequester(auth()->user());
+        $store = app(BookingRequestStore::class);
+        $department = $this->viewerDepartment;
+
+        if ($this->scope === 'mine') {
+            return $store->forRequester(auth()->user());
+        }
+
+        if ($department === null) {
+            return [];
+        }
+
+        return array_values(array_filter(
+            $store->forDepartment($department),
+            fn (array $bookingRequest): bool => ($bookingRequest['requester_department'] === $department) === ($this->scope === 'department'),
+        ));
+    }
+
+    /**
+     * The signed-in booker's department, which decides the department lists they can read.
+     */
+    #[Computed]
+    public function viewerDepartment(): ?string
+    {
+        return app(StaffDirectory::class)->departmentOf(auth()->user());
+    }
+
+    /**
+     * Switch between the booker's own requests and their department's lists.
+     */
+    public function updatedScope(): void
+    {
+        if (! in_array($this->scope, $this->scopes(), true)) {
+            $this->reset('scope');
+        }
+
+        $this->refreshBookingRequests();
+    }
+
+    /**
+     * Determine whether the signed-in booker made the request (only they may edit or cancel it).
+     *
+     * @param  BookingRequest  $bookingRequest
+     */
+    public function isOwnBookingRequest(array $bookingRequest): bool
+    {
+        return $bookingRequest['requester_id'] === auth()->id();
     }
 
     /**
@@ -151,15 +220,16 @@ new #[Title('Vehicle booking')] class extends BookingRequestList {
     #[Computed]
     public function selectedBookingRequest(): ?array
     {
-        return $this->selectedId === null ? null : $this->findOwnBookingRequest($this->selectedId);
+        return $this->selectedId === null ? null : $this->findVisibleBookingRequest($this->selectedId);
     }
 
     /**
-     * Open the detail modal for one of the booker's requests.
+     * Open the detail modal for a request the booker may read: their own, their department's,
+     * or one naming their department.
      */
     public function showBookingRequest(string $id): void
     {
-        abort_if($this->findOwnBookingRequest($id) === null, 404);
+        abort_if($this->findVisibleBookingRequest($id) === null, 404);
 
         $this->selectedId = $id;
         $this->isEditing = false;
@@ -188,7 +258,7 @@ new #[Title('Vehicle booking')] class extends BookingRequestList {
 
         abort_unless($bookingRequest['status']->isEditable(), 403);
 
-        $this->editForm->fillFromBookingRequest($bookingRequest);
+        $this->editForm->fillFromOwnBookingRequest($bookingRequest);
         $this->isEditing = true;
     }
 
@@ -223,7 +293,7 @@ new #[Title('Vehicle booking')] class extends BookingRequestList {
      */
     public function confirmCancellation(): void
     {
-        abort_unless($this->selectedBookingRequestOrFail()['status']->isCancellable(), 403);
+        abort_unless($this->selectedBookingRequestOrFail()['status']->isCancellableByBooker(), 403);
 
         $this->cancellationReason = '';
         $this->resetErrorBag('cancellationReason');
@@ -238,7 +308,7 @@ new #[Title('Vehicle booking')] class extends BookingRequestList {
     {
         $bookingRequest = $this->selectedBookingRequestOrFail();
 
-        abort_unless($bookingRequest['status']->isCancellable(), 403);
+        abort_unless($bookingRequest['status']->isCancellableByBooker(), 403);
 
         $this->validate(['cancellationReason' => ['nullable', 'string', 'max:255']]);
 
@@ -263,7 +333,27 @@ new #[Title('Vehicle booking')] class extends BookingRequestList {
     {
         $bookingRequest = app(BookingRequestStore::class)->find($id);
 
-        return $bookingRequest !== null && $bookingRequest['requester_id'] === auth()->id() ? $bookingRequest : null;
+        return $bookingRequest !== null && $this->isOwnBookingRequest($bookingRequest) ? $bookingRequest : null;
+    }
+
+    /**
+     * Find a request the booker may read: their own, or one made for or naming their department.
+     *
+     * @return BookingRequest|null
+     */
+    protected function findVisibleBookingRequest(string $id): ?array
+    {
+        $bookingRequest = app(BookingRequestStore::class)->find($id);
+        $department = $this->viewerDepartment;
+
+        if ($bookingRequest === null) {
+            return null;
+        }
+
+        $concernsDepartment = $department !== null
+            && ($bookingRequest['requester_department'] === $department || in_array($department, $bookingRequest['related_departments'], true));
+
+        return $this->isOwnBookingRequest($bookingRequest) || $concernsDepartment ? $bookingRequest : null;
     }
 
     /**
@@ -393,6 +483,31 @@ new #[Title('Vehicle booking')] class extends BookingRequestList {
             </div>
         </div>
 
+        {{-- Whose requests: mine, my department's, or other departments' naming mine (read only) --}}
+        @php
+            $scopeLabels = [
+                'mine' => __('My requests'),
+                'department' => __('My department\'s requests'),
+                'mentioned' => __('Requests naming my department'),
+            ];
+        @endphp
+        <div class="flex flex-wrap items-center gap-3">
+            <flux:radio.group wire:model.live="scope" variant="segmented" size="sm" data-test="request-scope">
+                @foreach ($this->scopes() as $scopeOption)
+                    <flux:radio :value="$scopeOption" :label="$scopeLabels[$scopeOption]" wire:key="scope-{{ $scopeOption }}" />
+                @endforeach
+            </flux:radio.group>
+            @if ($scope !== 'mine')
+                <flux:text class="text-xs" data-test="scope-hint">
+                    @if ($this->viewerDepartment)
+                        {{ __('Department: :department · view only — only the booker can edit or cancel a request.', ['department' => $this->viewerDepartment]) }}
+                    @else
+                        {{ __('Your account has no department, so there are no department requests to show.') }}
+                    @endif
+                </flux:text>
+            @endif
+        </div>
+
         @if (count($this->filteredBookingRequests) === 0)
             <div class="flex flex-col items-center gap-3 rounded-xl border border-dashed border-zinc-300 px-6 py-12 text-center dark:border-zinc-600" data-test="history-empty">
                 <span class="flex size-14 items-center justify-center rounded-full bg-blue-50 text-blue-500 dark:bg-blue-950/60 dark:text-blue-400">
@@ -432,6 +547,8 @@ new #[Title('Vehicle booking')] class extends BookingRequestList {
                                 $isClosed = in_array($bookingRequest['status'], [BookingStatus::Rejected, BookingStatus::Cancelled], true);
                                 $destinationCount = max(1, count($bookingRequest['stops']));
                                 $tone = $statusTones[$bookingRequest['status']->color()];
+                                $stage = BookingStage::of($bookingRequest);
+                                $isOwn = $this->isOwnBookingRequest($bookingRequest);
                             @endphp
                             <flux:table.row :key="$bookingRequest['id']">
                                 <flux:table.cell class="w-32 align-top">
@@ -491,6 +608,9 @@ new #[Title('Vehicle booking')] class extends BookingRequestList {
                                         <span class="size-2 rounded-full {{ $tone['dot'] }}" aria-hidden="true"></span>
                                         {{ $bookingRequest['status']->label() }}
                                     </span>
+                                    @if ($bookingRequest['status'] === BookingStatus::Approved)
+                                        <div class="mt-1 max-w-44 text-xs text-zinc-500 dark:text-zinc-400" data-test="stage-{{ $bookingRequest['id'] }}">{{ $stage->label() }}</div>
+                                    @endif
                                 </flux:table.cell>
 
                                 <flux:table.cell align="center" class="align-top">
@@ -504,7 +624,7 @@ new #[Title('Vehicle booking')] class extends BookingRequestList {
                                         >
                                             {{ __('View request form') }}
                                         </flux:button>
-                                        @if ($bookingRequest['status']->isCancellable())
+                                        @if ($isOwn && $bookingRequest['status']->isCancellableByBooker())
                                             <flux:button
                                                 size="xs"
                                                 variant="subtle"
@@ -592,9 +712,18 @@ new #[Title('Vehicle booking')] class extends BookingRequestList {
                         />
                     @endif
 
+                    @unless ($this->isOwnBookingRequest($selectedRequest))
+                        <flux:callout class="mx-auto mb-4 max-w-[210mm]" variant="secondary" icon="eye" :heading="__('View only: this request was made by :name. Only the booker can edit or cancel it.', ['name' => $selectedRequest['requester_name']])" data-test="read-only-notice" />
+                    @endunless
+
                     @if ($isEditing)
-                        <form id="edit-booking-request-form" wire:submit="saveChanges" class="mx-auto max-w-[210mm] rounded-xl bg-white p-6 shadow-xs dark:bg-zinc-800">
+                        <form id="edit-booking-request-form" wire:submit="saveChanges" class="mx-auto max-w-[210mm] space-y-5 rounded-xl bg-white p-6 shadow-xs dark:bg-zinc-800">
                             <x-booking-request-fields model="editForm" />
+                            <x-booker.related-departments-field
+                                model="editForm"
+                                :departments="$editForm->departmentOptions()"
+                                :requester-department="$selectedRequest['requester_department']"
+                            />
                         </form>
                     @else
                         <div x-ref="sheet" wire:key="fm-sheet-{{ $selectedRequest['id'] }}-{{ $selectedRequest['updated_at'] }}">
@@ -603,6 +732,14 @@ new #[Title('Vehicle booking')] class extends BookingRequestList {
 
                         {{-- On-screen only: live trip progress and request history (not part of the printed form) --}}
                         <div class="mx-auto mt-4 max-w-[210mm] space-y-3 rounded-xl bg-white p-4 shadow-xs dark:bg-zinc-800" data-test="request-activity">
+                            @php
+                                $selectedStage = BookingStage::of($selectedRequest);
+                            @endphp
+                            <div class="flex flex-wrap items-center justify-between gap-2" data-test="request-stage">
+                                <flux:heading size="sm">{{ __('Request stage') }}</flux:heading>
+                                <flux:badge size="sm" :color="$selectedStage->color()">{{ $selectedStage->label() }}</flux:badge>
+                            </div>
+
                             @if ($selectedRequest['requester_phone'] || $selectedRequest['preferred_driver'])
                                 <dl class="flex flex-wrap gap-x-6 gap-y-1 text-sm">
                                     @if ($selectedRequest['requester_phone'])
@@ -657,7 +794,10 @@ new #[Title('Vehicle booking')] class extends BookingRequestList {
                         <flux:button variant="ghost" wire:click="stopEditing">{{ __('Discard changes') }}</flux:button>
                         <flux:button type="submit" form="edit-booking-request-form" variant="primary" icon="check">{{ __('Save changes') }}</flux:button>
                     @else
-                        @if ($selectedRequest['status']->isCancellable())
+                        @php
+                            $isOwnSelectedRequest = $this->isOwnBookingRequest($selectedRequest);
+                        @endphp
+                        @if ($isOwnSelectedRequest && $selectedRequest['status']->isCancellableByBooker())
                             <flux:button variant="danger" icon="x-mark" wire:click="confirmCancellation" class="me-auto">
                                 {{ __('Cancel request') }}
                             </flux:button>
@@ -665,7 +805,7 @@ new #[Title('Vehicle booking')] class extends BookingRequestList {
                         <flux:modal.close>
                             <flux:button>{{ __('Close') }}</flux:button>
                         </flux:modal.close>
-                        @if ($selectedRequest['status']->isEditable())
+                        @if ($isOwnSelectedRequest && $selectedRequest['status']->isEditable())
                             <flux:button variant="primary" icon="pencil-square" wire:click="startEditing">{{ __('Edit') }}</flux:button>
                         @endif
                     @endif

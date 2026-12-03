@@ -564,18 +564,33 @@ test('a request that is no longer pending cannot be edited', function () {
         ->assertForbidden();
 });
 
-test('an approved request can be cancelled with a reason', function () {
+test('a request waiting for the department head can be cancelled with a reason', function () {
     Livewire::test('pages::booker.index')
-        ->call('showBookingRequest', 'BK-0002')
+        ->call('showBookingRequest', 'BK-0004')
         ->call('confirmCancellation')
         ->set('cancellationReason', 'Meeting moved online')
         ->call('cancelBookingRequest')
         ->assertHasNoErrors();
 
-    $cancelled = app(BookingRequestStore::class)->find('BK-0002');
+    $cancelled = app(BookingRequestStore::class)->find('BK-0004');
 
     expect($cancelled['status'])->toBe(BookingStatus::Cancelled)
         ->and($cancelled['status_note'])->toBe('Meeting moved online');
+});
+
+test('a request the department head already approved can no longer be cancelled by the booker', function () {
+    Livewire::test('pages::booker.index')
+        ->assertDontSeeHtml('data-test="row-cancel-BK-0002"')
+        ->assertSeeHtml('data-test="row-cancel-BK-0004"')
+        ->call('confirmCancellationFor', 'BK-0002')
+        ->assertForbidden();
+
+    Livewire::test('pages::booker.index')
+        ->call('showBookingRequest', 'BK-0002')
+        ->call('cancelBookingRequest')
+        ->assertForbidden();
+
+    expect(app(BookingRequestStore::class)->find('BK-0002')['status'])->toBe(BookingStatus::Approved);
 });
 
 test('a completed request cannot be cancelled', function () {
@@ -650,4 +665,97 @@ test('the FM form of a rejected request shows the rejection and its reason', fun
         ->call('showBookingRequest', 'BK-0003')
         ->assertSee('ไม่มีรถตู้ว่างในวันดังกล่าว')
         ->assertSeeHtml('fm-sign-name--rejected');
+});
+
+test('a request is saved with the related departments, leaving out the requester\'s own department', function () {
+    $myDepartment = app(StaffDirectory::class)->departmentOf(auth()->user());
+
+    fillBookingForm(Livewire::test('pages::booker.create'), validTripDetails())
+        ->assertSee('ฝ่ายที่เกี่ยวข้อง (ไม่บังคับ)')
+        ->set('form.related_departments', ['ฝ่ายวิศวกรรม', $myDepartment])
+        ->call('reviewNewRequest')
+        ->assertHasNoErrors()
+        ->call('submitNewRequest');
+
+    expect(app(BookingRequestStore::class)->find('BK-0011')['related_departments'])->toBe(['ฝ่ายวิศวกรรม']);
+});
+
+test('related departments must be known departments', function () {
+    fillBookingForm(Livewire::test('pages::booker.create'), validTripDetails())
+        ->set('form.related_departments', ['ฝ่ายที่ไม่มีอยู่จริง'])
+        ->call('reviewNewRequest')
+        ->assertHasErrors(['form.related_departments.0' => 'in']);
+});
+
+test('the booker can change the related departments while the request is pending', function () {
+    Livewire::test('pages::booker.index')
+        ->call('showBookingRequest', 'BK-0004')
+        ->call('startEditing')
+        ->set('editForm.related_departments', ['ฝ่ายบุคคล'])
+        ->call('saveChanges')
+        ->assertHasNoErrors();
+
+    expect(app(BookingRequestStore::class)->find('BK-0004')['related_departments'])->toBe(['ฝ่ายบุคคล']);
+});
+
+test('the department list shows every request made for the booker\'s department', function () {
+    $myDepartment = app(StaffDirectory::class)->departmentOf(auth()->user());
+    $colleagueRequest = app(BookingRequestStore::class)->create([...validTripDetails(), 'requester_department' => $myDepartment], User::factory()->create());
+
+    Livewire::test('pages::booker.index')
+        ->assertDontSee($colleagueRequest['id'])
+        ->set('scope', 'department')
+        ->assertSee([$colleagueRequest['id'], 'BK-0004', 'ดูได้อย่างเดียว'])
+        ->assertDontSee(['BK-0005', 'BK-0006']);
+});
+
+test('the mentioned list shows other departments\' requests that name the booker\'s department', function () {
+    Livewire::test('pages::booker.index')
+        ->set('scope', 'mentioned')
+        ->assertSee('BK-0006')
+        ->assertDontSee(['BK-0004', 'BK-0005']);
+});
+
+test('a request of the department or naming it can be read but not edited or cancelled', function (string $id) {
+    $myDepartment = app(StaffDirectory::class)->departmentOf(auth()->user());
+    $id = $id === 'colleague'
+        ? app(BookingRequestStore::class)->create([...validTripDetails(), 'requester_department' => $myDepartment], User::factory()->create())['id']
+        : $id;
+
+    Livewire::test('pages::booker.index')
+        ->call('showBookingRequest', $id)
+        ->assertSeeHtml('data-test="read-only-notice"')
+        ->assertDontSeeHtml('wire:click="startEditing"')
+        ->assertDontSeeHtml('wire:click="confirmCancellation"')
+        ->call('startEditing')
+        ->assertNotFound();
+
+    Livewire::test('pages::booker.index')
+        ->call('confirmCancellationFor', $id)
+        ->assertNotFound();
+
+    expect(app(BookingRequestStore::class)->find($id)['status'])->toBe(BookingStatus::Pending);
+})->with([
+    'a colleague\'s request' => 'colleague',
+    'another department naming mine' => 'BK-0006',
+]);
+
+test('the booker sees which stage an approved request has reached', function () {
+    $store = app(BookingRequestStore::class);
+    $store->approveRequest('BK-0004', auth()->user());
+
+    Livewire::test('pages::booker.index')
+        ->assertSeeInOrder(['BK-0004', 'รอแอดมินจัดรถ', 'BK-0002', 'คนขับยืนยันรับงานแล้ว'])
+        ->call('showBookingRequest', 'BK-0004')
+        ->assertSeeHtml('data-test="request-stage"')
+        ->assertSee(['ขั้นตอนของคำขอ', 'รอแอดมินจัดรถ']);
+
+    $store->assign('BK-0004', auth()->user(), 'Honda City · ขค 5678', 'สมชาย ใจดี', '07:15', '18:00');
+    $store->submitSchedule('BK-0004', auth()->user());
+
+    Livewire::test('pages::booker.index')->assertSee('รอหัวหน้าฝ่ายจัดรถตรวจสอบตารางงาน');
+
+    $store->approveSchedule('BK-0004', auth()->user());
+
+    Livewire::test('pages::booker.index')->assertSeeInOrder(['BK-0004', 'จัดรถเสร็จสิ้น']);
 });

@@ -5,6 +5,7 @@ use App\Contracts\VehicleStore;
 use App\Enums\BookingStatus;
 use App\Enums\ScheduleReviewStatus;
 use App\Livewire\BookingDispatchList;
+use App\Services\ApproverScope;
 use App\Services\BookingAssignmentChecker;
 use Flux\Flux;
 use Illuminate\Support\Facades\Date;
@@ -15,7 +16,8 @@ use Livewire\Attributes\Url;
 
 /**
  * Approver Portal: decide pending vehicle requests (approve without a vehicle, or reject
- * with a reason) and look back at the requests already decided.
+ * with a reason) and look back at the requests already decided. A department head sees
+ * and decides only the requests made for their own department.
  *
  * The admin team assigns the vehicle and driver afterwards on the vehicle schedule page.
  *
@@ -28,6 +30,7 @@ use Livewire\Attributes\Url;
  * @property-read array<string, array{id: string, plate: string}> $vehiclesByLabel
  * @property-read list<array{date: string, trips: list<BookingRequest>, submitted_by: ?string, submitted_at: ?string, round: int}> $daysAwaitingReview
  * @property-read array<string, array<'vehicle'|'driver', string>> $reviewProblems
+ * @property-read string|null $approverDepartment
  */
 new #[Title('Approve requests')] class extends BookingDispatchList {
     /**
@@ -58,6 +61,8 @@ new #[Title('Approve requests')] class extends BookingDispatchList {
 
     public string $changeComment = '';
 
+    public string $rejectionReason = '';
+
     /**
      * The portal has no search or filters, so ignore any left in an old link.
      */
@@ -80,6 +85,53 @@ new #[Title('Approve requests')] class extends BookingDispatchList {
         return Gate::allows('review-vehicle-schedules')
             ? ['schedules', 'pending', 'history']
             : ['pending', 'history'];
+    }
+
+    /**
+     * Only the requests made for the approver's own department; none for people who are not approvers.
+     *
+     * @return list<BookingRequest>
+     */
+    protected function loadBookingRequests(): array
+    {
+        return app(ApproverScope::class)->requestsFor(auth()->user());
+    }
+
+    /**
+     * The department whose requests the signed-in approver decides (null when they decide none).
+     */
+    #[Computed]
+    public function approverDepartment(): ?string
+    {
+        return app(ApproverScope::class)->departmentOf(auth()->user());
+    }
+
+    /**
+     * Open a request only when it belongs to the approver's department.
+     *
+     * @return BookingRequest
+     */
+    protected function selectBookingRequestOrFail(string $id): array
+    {
+        $bookingRequest = parent::selectBookingRequestOrFail($id);
+
+        abort_unless(app(ApproverScope::class)->canDecide(auth()->user(), $bookingRequest), 404);
+
+        return $bookingRequest;
+    }
+
+    /**
+     * The open request, as long as it still belongs to the approver's department.
+     *
+     * @return BookingRequest
+     */
+    protected function selectedBookingRequestOrFail(): array
+    {
+        $bookingRequest = parent::selectedBookingRequestOrFail();
+
+        abort_unless(app(ApproverScope::class)->canDecide(auth()->user(), $bookingRequest), 404);
+
+        return $bookingRequest;
     }
 
     /**
@@ -403,6 +455,8 @@ new #[Title('Approve requests')] class extends BookingDispatchList {
      */
     public function approveRequest(string $id): void
     {
+        Gate::authorize('approve-booking-requests');
+
         $bookingRequest = $this->selectBookingRequestOrFail($id);
 
         abort_unless($bookingRequest['status'] === BookingStatus::Pending, 403);
@@ -413,6 +467,47 @@ new #[Title('Approve requests')] class extends BookingDispatchList {
 
         Flux::modal('booking-request-detail')->close();
         Flux::toast(variant: 'success', text: __('Request :id approved. The admin team will assign a vehicle and driver.', ['id' => $bookingRequest['id']]));
+    }
+
+    /**
+     * Open the rejection modal for a pending request; only an approver may reject.
+     */
+    public function startRejection(string $id): void
+    {
+        Gate::authorize('approve-booking-requests');
+
+        $bookingRequest = $this->selectBookingRequestOrFail($id);
+
+        abort_unless($bookingRequest['status'] === BookingStatus::Pending, 403);
+
+        $this->rejectionReason = '';
+        $this->resetErrorBag();
+
+        Flux::modal('confirm-rejection')->show();
+    }
+
+    /**
+     * Reject the open pending request; the reason is required and shown to the booker.
+     */
+    public function rejectBookingRequest(): void
+    {
+        Gate::authorize('approve-booking-requests');
+
+        $bookingRequest = $this->selectedBookingRequestOrFail();
+
+        abort_unless($bookingRequest['status'] === BookingStatus::Pending, 403);
+
+        $this->validate(
+            ['rejectionReason' => ['required', 'string', 'max:255']],
+            attributes: ['rejectionReason' => __('reason')],
+        );
+
+        app(BookingRequestStore::class)->reject($bookingRequest['id'], auth()->user(), trim($this->rejectionReason));
+
+        $this->refreshBookingRequests();
+
+        Flux::modal('confirm-rejection')->close();
+        Flux::toast(variant: 'warning', text: __('Request :id rejected.', ['id' => $bookingRequest['id']]));
     }
 
     /**
@@ -464,6 +559,17 @@ new #[Title('Approve requests')] class extends BookingDispatchList {
 
 <section class="approver-theme flex w-full flex-col gap-6">
     <x-approver.portal-header :current-tab="$tab" />
+
+    @if ($tab !== 'schedules')
+        {{-- Whose requests the approver decides: their own department only --}}
+        @if ($this->approverDepartment)
+            <flux:callout class="mx-auto w-full max-w-5xl" variant="secondary" icon="building-office" data-test="approver-department"
+                :heading="__('You approve the requests of :department only.', ['department' => $this->approverDepartment])" />
+        @else
+            <flux:callout class="mx-auto w-full max-w-5xl" variant="warning" icon="exclamation-triangle" data-test="not-an-approver"
+                :heading="__('Your account cannot approve requests. Only an active department head (approver) with a department can approve that department\'s requests.')" />
+        @endif
+    @endif
 
     @if ($tab === 'schedules')
         {{-- Vehicle schedules awaiting confirmation, one card per day --}}

@@ -58,6 +58,15 @@ class BookingRequestForm extends Form
     public ?string $preferred_driver = null;
 
     /**
+     * Other departments the request concerns; they may read it. Only the booker's forms ask for them.
+     *
+     * @var list<string>
+     */
+    public array $related_departments = [];
+
+    public bool $asksForRelatedDepartments = false;
+
+    /**
      * Get the validation rules for the form.
      *
      * @return array<string, array<int, mixed>>
@@ -67,6 +76,10 @@ class BookingRequestForm extends Form
         $rules = $this->stops === []
             ? $this->bookingRequestRules()
             : [...$this->bookingRequestRules(), ...$this->bookingStopRules()];
+
+        if ($this->asksForRelatedDepartments) {
+            $rules = [...$rules, ...$this->relatedDepartmentRules($this->departmentOptions())];
+        }
 
         return $this->isNewRequestForm
             ? [...$rules, ...$this->newRequestRules($this->departmentOptions())]
@@ -79,9 +92,10 @@ class BookingRequestForm extends Form
     public function startNewRequest(User $requester): void
     {
         $this->isNewRequestForm = true;
+        $this->asksForRelatedDepartments = true;
         $this->booking_date = Date::today()->toDateString();
         $this->requester_name = $requester->name;
-        $this->requester_department = app(StaffDirectory::class)->findByEmail($requester->email)['department'] ?? '';
+        $this->requester_department = app(StaffDirectory::class)->departmentOf($requester) ?? '';
         $this->startStops();
     }
 
@@ -183,6 +197,19 @@ class BookingRequestForm extends Form
     }
 
     /**
+     * Fill the form from the booker's own request, including the related departments they may change.
+     *
+     * @param  BookingRequest  $bookingRequest
+     */
+    public function fillFromOwnBookingRequest(array $bookingRequest): void
+    {
+        $this->fillFromBookingRequest($bookingRequest);
+
+        $this->asksForRelatedDepartments = true;
+        $this->related_departments = $bookingRequest['related_departments'];
+    }
+
+    /**
      * Validate the form and return the trip details.
      *
      * @return BookingRequestAttributes
@@ -201,6 +228,10 @@ class BookingRequestForm extends Form
                 'passengers' => (int) $stop['passengers'],
                 'place' => trim($stop['place']),
             ], array_values($validated['stops']));
+        }
+
+        if ($this->asksForRelatedDepartments) {
+            $tripDetails['related_departments'] = array_values($validated['related_departments'] ?? []);
         }
 
         if ($this->isNewRequestForm) {

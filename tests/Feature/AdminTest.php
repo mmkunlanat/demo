@@ -9,6 +9,7 @@ use App\Enums\BookingStatus;
 use App\Enums\UserRole;
 use App\Enums\VehicleStatus;
 use App\Models\User;
+use Livewire\Exceptions\MethodNotFoundException;
 use Livewire\Livewire;
 
 beforeEach(function () {
@@ -50,7 +51,9 @@ test('the overview shows workload and fleet readiness', function () {
 |--------------------------------------------------------------------------
 */
 
-test('an admin can dispatch a pending request and change its 24-hour times', function () {
+test('an admin can dispatch a request the department head approved and change its 24-hour times', function () {
+    approveByDepartmentHead('BK-0006');
+
     Livewire::test('pages::admin.bookings')
         ->call('startDispatch', 'BK-0006')
         ->assertSet('departureTime', '06:00')
@@ -67,7 +70,22 @@ test('an admin can dispatch a pending request and change its 24-hour times', fun
         ->and($dispatched['departure_time'])->toBe('07:30')
         ->and($dispatched['return_time'])->toBe('18:15')
         ->and($dispatched['vehicle'])->toBe('Toyota Commuter · ฮข 4821')
-        ->and($dispatched['approver_name'])->toBe('ผู้ดูแล ทดสอบ');
+        ->and($dispatched['approver_name'])->toBe('หัวหน้าฝ่าย ทดสอบ');
+});
+
+test('an admin cannot dispatch or reject a request the department head has not approved', function () {
+    Livewire::test('pages::admin.bookings')
+        ->assertDontSeeHtml("startDispatch('BK-0006')")
+        ->assertDontSeeHtml('startRejection')
+        ->call('startDispatch', 'BK-0006')
+        ->assertForbidden();
+
+    Livewire::test('pages::admin.schedule')
+        ->assertSet('unscheduledRequests', fn (array $waiting): bool => ! in_array('BK-0006', array_column($waiting, 'id'), true));
+
+    expect(app(BookingRequestStore::class)->find('BK-0006'))
+        ->status->toBe(BookingStatus::Pending)
+        ->vehicle->toBeNull();
 });
 
 test('an approved trip can be reassigned to another vehicle and driver', function () {
@@ -85,12 +103,14 @@ test('an approved trip can be reassigned to another vehicle and driver', functio
 });
 
 test('dispatch suggests the smallest vehicle that fits the passengers', function () {
+    approveByDepartmentHead('BK-0005');
+
     Livewire::test('pages::admin.bookings')
         ->call('startDispatch', 'BK-0005')
         ->assertSet('vehicle', 'Toyota Fortuner · กข 1234');
 });
 
-test('a driver already on an overlapping trip cannot be dispatched again', function () {
+test('a driver already on an overlapping trip can still be given the job (one driver may take several jobs)', function () {
     $overlapping = app(BookingRequestStore::class)->create([
         'travel_date' => now()->addDays(2)->toDateString(),
         'departure_time' => '10:00',
@@ -102,18 +122,23 @@ test('a driver already on an overlapping trip cannot be dispatched again', funct
         'notes' => null,
     ], User::factory()->create());
 
+    approveByDepartmentHead($overlapping['id']);
+
     Livewire::test('pages::admin.bookings')
         ->call('startDispatch', $overlapping['id'])
         ->set('vehicle', 'Toyota Commuter · ฮข 4821')
         ->set('driver', 'สมชาย ใจดี')
         ->call('dispatchBookingRequest')
-        ->assertHasErrors('driver')
-        ->assertSee('BK-0002');
+        ->assertHasNoErrors();
 
-    expect(app(BookingRequestStore::class)->find($overlapping['id'])['status'])->toBe(BookingStatus::Pending);
+    expect(app(BookingRequestStore::class)->find($overlapping['id']))
+        ->vehicle->toBe('Toyota Commuter · ฮข 4821')
+        ->driver->toBe('สมชาย ใจดี');
 });
 
 test('dispatch rejects unavailable vehicles and invalid times', function (string $field, mixed $value, string $errorField, string $rule) {
+    approveByDepartmentHead('BK-0006');
+
     Livewire::test('pages::admin.bookings')
         ->call('startDispatch', 'BK-0006')
         ->set('vehicle', 'Toyota Commuter · ฮข 4821')
@@ -122,7 +147,7 @@ test('dispatch rejects unavailable vehicles and invalid times', function (string
         ->call('dispatchBookingRequest')
         ->assertHasErrors([$errorField => $rule]);
 
-    expect(app(BookingRequestStore::class)->find('BK-0006')['status'])->toBe(BookingStatus::Pending);
+    expect(app(BookingRequestStore::class)->find('BK-0006')['vehicle'])->toBeNull();
 })->with([
     'vehicle in maintenance' => ['vehicle', 'Isuzu D-Max · ทต 3456', 'vehicle', 'in'],
     'driver on leave' => ['driver', 'บุญส่ง ทองดี', 'driver', 'in'],
@@ -144,19 +169,15 @@ test('only approved trips can be marked as completed', function () {
         ->assertForbidden();
 });
 
-test('cancelling from the admin page requires a reason', function () {
-    $component = Livewire::test('pages::admin.bookings')
-        ->call('startCancellation', 'BK-0002')
-        ->call('cancelBookingRequest')
-        ->assertHasErrors(['cancellationReason' => 'required']);
+test('the admin page offers no way to cancel a request', function () {
+    Livewire::test('pages::admin.bookings')
+        ->assertDontSeeHtml('startCancellation')
+        ->assertDontSeeHtml('confirm-cancellation');
+
+    expect(fn () => Livewire::test('pages::admin.bookings')->call('startCancellation', 'BK-0002'))
+        ->toThrow(MethodNotFoundException::class);
 
     expect(app(BookingRequestStore::class)->find('BK-0002')['status'])->toBe(BookingStatus::Approved);
-
-    $component->set('cancellationReason', 'ลูกค้ายกเลิกการประชุม')->call('cancelBookingRequest')->assertHasNoErrors();
-
-    expect(app(BookingRequestStore::class)->find('BK-0002'))
-        ->status->toBe(BookingStatus::Cancelled)
-        ->status_note->toBe('ลูกค้ายกเลิกการประชุม');
 });
 
 /*
@@ -198,6 +219,8 @@ test('a vehicle put into maintenance can no longer be assigned', function () {
         ->set('status', VehicleStatus::Maintenance->value)
         ->call('save')
         ->assertHasNoErrors();
+
+    approveByDepartmentHead('BK-0006');
 
     Livewire::test('pages::admin.bookings')
         ->call('startDispatch', 'BK-0006')

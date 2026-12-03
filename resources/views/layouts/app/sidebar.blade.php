@@ -18,40 +18,39 @@
                         {{ __('Dashboard') }}
                     </flux:sidebar.item>
 
-                    <flux:sidebar.item icon="truck" :href="route('booker')" :current="request()->routeIs('booker', 'booker.*')" wire:navigate>
-                        {{ __('Vehicle booking') }}
+                    {{-- The four main pages, named as the organisation calls them. --}}
+                    <flux:sidebar.item icon="truck" :href="route('booker')" :current="request()->routeIs('booker', 'booker.*')" wire:navigate data-test="nav-booker">
+                        {{ __('Book a vehicle (Booker)') }}
                     </flux:sidebar.item>
 
-                    <flux:sidebar.item icon="clipboard-document-check" :href="route('approver')" :current="request()->routeIs('approver')" wire:navigate>
-                        {{ __('Approve requests') }}
+                    <flux:sidebar.item icon="identification" :href="route('driver')" :current="request()->routeIs('driver')" wire:navigate data-test="nav-driver">
+                        {{ __('Vehicle driver (Driver)') }}
                     </flux:sidebar.item>
 
-                    @can('review-vehicle-schedules')
-                        <flux:sidebar.item
-                            icon="calendar-days"
-                            :href="route('approver.schedules')"
-                            :current="request()->routeIs('approver.schedules')"
-                            :badge="count($bookingStore->activeSchedules(\App\Enums\ScheduleReviewStatus::PendingReview)) ?: null"
-                            badge:color="amber"
-                            wire:navigate
-                        >
-                            {{ __('Vehicle schedule review') }}
-                        </flux:sidebar.item>
-                    @endcan
-
-                    <flux:sidebar.item icon="identification" :href="route('driver')" :current="request()->routeIs('driver')" wire:navigate>
-                        {{ __('My trips') }}
+                    {{-- New requests from the approver's department are flagged here, so the department head notices them. --}}
+                    <flux:sidebar.item
+                        icon="clipboard-document-check"
+                        :href="route('approver')"
+                        :current="request()->routeIs('approver')"
+                        :badge="count(app(\App\Services\ApproverScope::class)->pendingFor(auth()->user())) ?: null"
+                        badge:color="amber"
+                        wire:navigate
+                        data-test="nav-approver"
+                    >
+                        {{ __('Approval (Approver)') }}
                     </flux:sidebar.item>
 
+                    {{-- The admin area opens on the vehicle schedule spreadsheet (for those allowed to use it). --}}
                     <flux:sidebar.item
                         icon="shield-check"
-                        :href="route('admin.schedule')"
-                        :current="request()->routeIs('admin.*')"
+                        :href="auth()->user()->can('review-vehicle-schedules') ? route('approver.schedules') : route('admin.schedule')"
+                        :current="request()->routeIs('admin.*', 'approver.schedules')"
                         :badge="count($bookingStore->activeSchedules(\App\Enums\ScheduleReviewStatus::ChangesRequested)) ?: null"
                         badge:color="red"
                         wire:navigate
+                        data-test="nav-admin"
                     >
-                        {{ __('Administration') }}
+                        {{ __('Administration (Admin)') }}
                     </flux:sidebar.item>
                 </flux:sidebar.group>
             </flux:sidebar.nav>

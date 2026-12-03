@@ -17,12 +17,107 @@ test('guests are redirected to the login page', function () {
     $this->get(route('approver'))->assertRedirect(route('login'));
 });
 
-test('the approver page opens on the pending queue, soonest trip first', function () {
+/**
+ * A pending request made by a colleague for the signed-in approver's own department.
+ *
+ * @param  array<string, mixed>  $overrides
+ * @return array<string, mixed>
+ */
+function pendingRequestForMyDepartment(array $overrides = []): array
+{
+    return app(BookingRequestStore::class)->create([
+        'travel_date' => now()->addDays(3)->toDateString(),
+        'departure_time' => '09:00',
+        'return_time' => '12:00',
+        'origin' => 'สำนักงานใหญ่',
+        'destination' => 'สาขาบางนา',
+        'passengers' => 2,
+        'purpose' => 'ประชุมลูกค้า',
+        'notes' => null,
+        'requester_department' => app(StaffDirectory::class)->departmentOf(auth()->user()),
+        ...$overrides,
+    ], User::factory()->create(['name' => 'สมใจ เพื่อนร่วมฝ่าย']));
+}
+
+/**
+ * Give the signed-in user (US-001) other roles in the staff directory.
+ *
+ * @param  list<string>  $roles
+ */
+function giveSignedInUserRoles(array $roles, bool $isActive = true): void
+{
+    $staff = app(StaffDirectory::class);
+    $member = $staff->find('US-001');
+
+    $staff->update('US-001', [...array_intersect_key($member, array_flip(['name', 'email', 'department'])), 'roles' => $roles, 'is_active' => $isActive]);
+}
+
+test('the approver page opens on the department\'s pending queue, soonest trip first', function () {
+    $colleagueRequest = pendingRequestForMyDepartment(['travel_date' => now()->addDay()->toDateString()]);
+
     $this->get(route('approver'))
         ->assertOk()
-        ->assertSeeInOrder(['BK-0005', 'BK-0006', 'BK-0004'])
-        ->assertSee(['สมหญิง รักงาน', 'วิชัย มั่นคง'])
-        ->assertDontSee('BK-0001');
+        ->assertSeeInOrder([$colleagueRequest['id'], 'BK-0004'])
+        ->assertSee('สมใจ เพื่อนร่วมฝ่าย')
+        ->assertDontSee(['BK-0001', 'BK-0005', 'BK-0006']);
+});
+
+test('the approver page says which department the approver decides for', function () {
+    $this->get(route('approver'))
+        ->assertOk()
+        ->assertSee('คุณพิจารณาอนุมัติได้เฉพาะคำขอของ '.app(StaffDirectory::class)->departmentOf(auth()->user()));
+});
+
+test('requests of other departments, even ones naming the approver\'s department, cannot be opened or decided', function (string $id, string $action) {
+    Livewire::test('pages::approver.index')
+        ->call($action, $id)
+        ->assertNotFound();
+
+    expect(app(BookingRequestStore::class)->find($id)['status'])->toBe(BookingStatus::Pending);
+})->with([
+    'another department' => 'BK-0005',
+    'another department naming mine' => 'BK-0006',
+])->with(['showBookingRequest', 'approveRequest', 'startRejection']);
+
+test('a rejection cannot be switched to another department\'s request', function () {
+    Livewire::test('pages::approver.index')
+        ->call('startRejection', 'BK-0004')
+        ->set('selectedId', 'BK-0005')
+        ->set('rejectionReason', 'ไม่จำเป็น')
+        ->call('rejectBookingRequest')
+        ->assertNotFound();
+
+    expect(app(BookingRequestStore::class)->find('BK-0005')['status'])->toBe(BookingStatus::Pending);
+});
+
+test('people who are not active approvers see no queue and cannot decide', function (array $roles, bool $isActive) {
+    giveSignedInUserRoles($roles, $isActive);
+
+    $this->get(route('approver'))
+        ->assertOk()
+        ->assertSeeHtml('data-test="not-an-approver"')
+        ->assertDontSee('BK-0004');
+
+    Livewire::test('pages::approver.index')
+        ->call('approveRequest', 'BK-0004')
+        ->assertForbidden();
+
+    Livewire::test('pages::approver.index')
+        ->call('startRejection', 'BK-0004')
+        ->assertForbidden();
+
+    expect(app(BookingRequestStore::class)->find('BK-0004')['status'])->toBe(BookingStatus::Pending);
+})->with([
+    'a booker' => [['booker'], true],
+    'an inactive approver' => [['approver'], false],
+]);
+
+test('the approver menu shows how many of the department\'s requests are waiting', function () {
+    pendingRequestForMyDepartment();
+
+    $html = $this->get(route('booker'))->assertOk()->getContent();
+
+    expect($html)->toMatch('/data-test="nav-approver".*?>\s*2\s*</s');
 });
 
 test('the portal shows its tabs, and the schedule tab only to the Head of Admin', function () {
@@ -42,7 +137,7 @@ test('the portal shows its tabs, and the schedule tab only to the Head of Admin'
     $this->get(route('approver', ['tab' => 'schedules']))
         ->assertOk()
         ->assertDontSeeHtml('data-test="schedules-tab"')
-        ->assertSee('BK-0005');
+        ->assertSee('BK-0004');
 });
 
 test('all three tabs stay on the approver page', function () {
@@ -80,25 +175,25 @@ test('a pending request card shows the requester, phone, driver wish and every m
             ['detail' => 'ตรวจรับมอบงาน', 'time' => null, 'passengers' => 1, 'place' => 'สนามบินดอนเมือง'],
             ['detail' => 'ประชุมนำเสนอโครงการ', 'time' => '13:00', 'passengers' => 2, 'place' => 'คลังสินค้า บางนา'],
         ],
-        'requester_department' => 'ฝ่ายบริหาร',
+        'requester_department' => app(StaffDirectory::class)->departmentOf(auth()->user()),
         'requester_phone' => '087-802-0860',
         'preferred_driver' => 'ปิยะวัฒน์',
     ], User::factory()->create(['name' => 'สมหมาย ใจงาม']));
 
     $this->get(route('approver'))
         ->assertOk()
-        ->assertSee([$created['id'], 'สมหมาย ใจงาม (ฝ่ายบริหาร)', '087-802-0860', 'ปิยะวัฒน์ (ผู้ขอระบุ)'])
+        ->assertSee([$created['id'], 'สมหมาย ใจงาม ('.app(StaffDirectory::class)->departmentOf(auth()->user()).')', '087-802-0860', 'ปิยะวัฒน์ (ผู้ขอระบุ)'])
         ->assertSee(['ตรวจรับมอบงาน', 'ประชุมนำเสนอโครงการ', '13:00 น. / 2 คน', 'คลังสินค้า บางนา', '2 รายการ', 'มีกระเป๋าเอกสาร 2 ลัง'])
         ->assertSee('มานพ ผู้อนุมัติ');
 });
 
 test('an approver can approve a pending request without choosing a vehicle', function () {
     Livewire::test('pages::approver.index')
-        ->call('approveRequest', 'BK-0006')
+        ->call('approveRequest', 'BK-0004')
         ->assertHasNoErrors()
-        ->assertDontSeeHtml('data-test="approve-BK-0006"');
+        ->assertDontSeeHtml('data-test="approve-BK-0004"');
 
-    $approved = app(BookingRequestStore::class)->find('BK-0006');
+    $approved = app(BookingRequestStore::class)->find('BK-0004');
 
     expect($approved['status'])->toBe(BookingStatus::Approved)
         ->and($approved['vehicle'])->toBeNull()
@@ -107,22 +202,22 @@ test('an approver can approve a pending request without choosing a vehicle', fun
 });
 
 test('an approved request waits for the admin team, who keep the approver as the decision maker', function () {
-    Livewire::test('pages::approver.index')->call('approveRequest', 'BK-0006');
+    Livewire::test('pages::approver.index')->call('approveRequest', 'BK-0004');
 
     $schedule = Livewire::test('pages::admin.schedule');
 
-    expect(array_column($schedule->get('unscheduledRequests'), 'id'))->toContain('BK-0006');
+    expect(array_column($schedule->get('unscheduledRequests'), 'id'))->toContain('BK-0004');
 
     $this->actingAs(User::factory()->create(['name' => 'ผู้ดูแล ทดสอบ']));
 
     Livewire::test('pages::admin.bookings')
-        ->call('startDispatch', 'BK-0006')
+        ->call('startDispatch', 'BK-0004')
         ->set('vehicle', 'Toyota Commuter · ฮข 4821')
         ->set('driver', 'อนุชา แก้วมณี')
         ->call('dispatchBookingRequest')
         ->assertHasNoErrors();
 
-    $dispatched = app(BookingRequestStore::class)->find('BK-0006');
+    $dispatched = app(BookingRequestStore::class)->find('BK-0004');
 
     expect($dispatched['vehicle'])->toBe('Toyota Commuter · ฮข 4821')
         ->and($dispatched['approver_name'])->toBe('มานพ ผู้อนุมัติ');
@@ -172,7 +267,7 @@ test('only an approved day can be opened', function () {
 test('an old search or status filter in the link no longer hides the pending queue', function () {
     $this->get(route('approver', ['status' => 'approved', 'q' => 'nowhere']))
         ->assertOk()
-        ->assertSee(['BK-0005', 'BK-0006', 'BK-0004']);
+        ->assertSee('BK-0004');
 });
 
 test('the past trips preset sets the travel date range to before today', function () {
@@ -186,12 +281,12 @@ test('the past trips preset sets the travel date range to before today', functio
 
 test('an approver can reject a pending request with a reason', function () {
     Livewire::test('pages::approver.index')
-        ->call('startRejection', 'BK-0005')
+        ->call('startRejection', 'BK-0004')
         ->set('rejectionReason', 'งบประมาณเดือนนี้หมดแล้ว')
         ->call('rejectBookingRequest')
         ->assertHasNoErrors();
 
-    $rejected = app(BookingRequestStore::class)->find('BK-0005');
+    $rejected = app(BookingRequestStore::class)->find('BK-0004');
 
     expect($rejected['status'])->toBe(BookingStatus::Rejected)
         ->and($rejected['status_note'])->toBe('งบประมาณเดือนนี้หมดแล้ว')
@@ -200,12 +295,12 @@ test('an approver can reject a pending request with a reason', function () {
 
 test('rejecting requires a reason', function () {
     Livewire::test('pages::approver.index')
-        ->call('startRejection', 'BK-0005')
+        ->call('startRejection', 'BK-0004')
         ->call('rejectBookingRequest')
         ->assertHasErrors(['rejectionReason' => 'required'])
         ->assertSee('กรุณากรอกเหตุผล');
 
-    expect(app(BookingRequestStore::class)->find('BK-0005')['status'])->toBe(BookingStatus::Pending);
+    expect(app(BookingRequestStore::class)->find('BK-0004')['status'])->toBe(BookingStatus::Pending);
 });
 
 test('a request that is no longer pending cannot be decided again', function (string $action) {

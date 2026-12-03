@@ -85,8 +85,8 @@ new #[Title('Vehicle schedule')] class extends ScheduleDispatchList {
     }
 
     /**
-     * Requests waiting for a vehicle and driver, soonest trip first: pending ones, and
-     * ones the approver has approved without a vehicle yet.
+     * Requests waiting for a vehicle and driver, soonest trip first: the ones the department
+     * head has approved that have no vehicle yet. Pending requests are not the admin team's to plan.
      *
      * @return list<BookingRequest>
      */
@@ -95,8 +95,7 @@ new #[Title('Vehicle schedule')] class extends ScheduleDispatchList {
     {
         $waiting = array_values(array_filter(
             app(BookingRequestStore::class)->all(),
-            fn (array $bookingRequest): bool => $bookingRequest['status'] === BookingStatus::Pending
-                || ($bookingRequest['status'] === BookingStatus::Approved && $bookingRequest['vehicle'] === null),
+            fn (array $bookingRequest): bool => $bookingRequest['status'] === BookingStatus::Approved && $bookingRequest['vehicle'] === null,
         ));
 
         usort($waiting, fn (array $first, array $second): int => [$first['travel_date'], $first['departure_time']] <=> [$second['travel_date'], $second['departure_time']]);

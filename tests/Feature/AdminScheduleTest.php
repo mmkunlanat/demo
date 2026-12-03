@@ -44,7 +44,7 @@ test('the vehicle schedule is the main admin page', function () {
         ->assertSee(__('Add job'))
         ->assertSee(route('admin.dashboard'));
 
-    $this->get(route('dashboard'))->assertSee(route('admin.schedule'));
+    $this->get(route('dashboard'))->assertSee(route('approver.schedules'));
 });
 
 test('the schedule lists upcoming dispatched trips in time order', function () {
@@ -61,6 +61,8 @@ test('the schedule can be filtered by review status', function () {
 });
 
 test('a waiting request can be added to the schedule with a vehicle and driver', function () {
+    approveByDepartmentHead('BK-0005');
+
     Livewire::test('pages::admin.schedule')
         ->call('startAddingJob')
         ->assertSet('addMode', 'request')
